@@ -1,0 +1,347 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+
+	"mewcode/internal/agent"
+	"mewcode/internal/config"
+	"mewcode/internal/llm"
+	"mewcode/internal/tool"
+)
+
+type fakeProvider struct {
+	response []llm.StreamEvent
+	requests chan llm.StreamRequest
+}
+
+func (p *fakeProvider) Name() string  { return "fake" }
+func (p *fakeProvider) Model() string { return "fake-model" }
+func (p *fakeProvider) Stream(_ context.Context, request llm.StreamRequest) <-chan llm.StreamEvent {
+	p.requests <- request
+	events := make(chan llm.StreamEvent, len(p.response))
+	for _, event := range p.response {
+		events <- event
+	}
+	close(events)
+	return events
+}
+
+func TestFailedTurnKeepsStructuredTrace(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	fake := &fakeProvider{
+		response: []llm.StreamEvent{{Err: errors.New("bad key")}},
+		requests: make(chan llm.StreamRequest, 1),
+	}
+	m.provider = fake
+	m.agent, _ = agent.New(fake, m.registry, m.executor)
+	m.textarea.SetValue("失败请求")
+
+	next, _ := m.submit()
+	streaming := next.(Model)
+	userEvent := <-streaming.events
+	next, _ = streaming.updateStreaming(agentEventMsg(userEvent))
+	streaming = next.(Model)
+	request := <-fake.requests
+	if len(request.Messages) != 3 ||
+		request.Messages[0].Role != llm.RoleInstruction ||
+		!strings.Contains(request.Messages[0].Content, `type="environment"`) ||
+		request.Messages[1].Role != llm.RoleInstruction ||
+		!strings.Contains(request.Messages[1].Content, `type="hint"`) ||
+		request.Messages[2].Content != "失败请求" {
+		t.Fatalf("请求消息 = %#v", request.Messages)
+	}
+
+	event := <-streaming.events
+	next, _ = streaming.updateStreaming(agentEventMsg(event))
+	idle := next.(Model)
+	if messages := idle.conv.Messages(); len(messages) != 1 || messages[0].Content != "失败请求" {
+		t.Fatalf("失败轮次 trace = %#v", messages)
+	}
+	if idle.state != stateIdle {
+		t.Fatalf("state = %v，期望 idle", idle.state)
+	}
+}
+
+func TestSuccessfulTurnEntersHistory(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	fake := &fakeProvider{
+		response: []llm.StreamEvent{
+			{TextDelta: "成功回复"},
+			{Done: &llm.Completion{Message: llm.Message{Role: "assistant", Content: "成功回复"}}},
+		},
+		requests: make(chan llm.StreamRequest, 1),
+	}
+	m.provider = fake
+	m.agent, _ = agent.New(fake, m.registry, m.executor)
+	m.textarea.SetValue("成功请求")
+
+	next, _ := m.submit()
+	streaming := next.(Model)
+	userEvent := <-streaming.events
+	next, _ = streaming.updateStreaming(agentEventMsg(userEvent))
+	streaming = next.(Model)
+	<-fake.requests
+	for streaming.state != stateIdle {
+		event := <-streaming.events
+		next, _ = streaming.updateStreaming(agentEventMsg(event))
+		streaming = next.(Model)
+	}
+	idle := streaming
+
+	messages := idle.conv.Messages()
+	if len(messages) != 2 ||
+		messages[0].Role != "user" || messages[0].Content != "成功请求" ||
+		messages[1].Role != "assistant" || messages[1].Content != "成功回复" {
+		t.Fatalf("成功历史 = %#v", messages)
+	}
+}
+
+func TestAltEnterAddsNewline(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.textarea.SetValue("第一行")
+	next, _ := m.updateIdle(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt})
+	got := next.(Model).textarea.Value()
+	if got != "第一行\n" {
+		t.Fatalf("Alt+Enter 后输入 = %q", got)
+	}
+}
+
+func TestApprovalDefaultsToDenyAndAllowsY(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		key     tea.KeyPressMsg
+		allowed bool
+	}{
+		{key: tea.KeyPressMsg{Code: tea.KeyEnter}, allowed: false},
+		{key: tea.KeyPressMsg{Code: tea.KeyEsc}, allowed: false},
+		{key: tea.KeyPressMsg{Code: 'n', Text: "n"}, allowed: false},
+		{key: tea.KeyPressMsg{Code: 'N', Text: "N"}, allowed: false},
+		{key: tea.KeyPressMsg{Code: 'y', Text: "y"}, allowed: true},
+		{key: tea.KeyPressMsg{Code: 'Y', Text: "Y"}, allowed: true},
+	} {
+		m := testModel()
+		reply := make(chan bool, 1)
+		m.state = stateConfirming
+		m.events = make(chan agent.Event)
+		m.approval = &agent.ApprovalRequest{Reply: reply}
+		next, _ := m.updateConfirming(test.key)
+		if got := <-reply; got != test.allowed {
+			t.Fatalf("按键 %q 的审批结果 = %v", test.key.String(), got)
+		}
+		if next.(Model).state != stateStreaming {
+			t.Fatalf("按键 %q 后未恢复执行状态", test.key.String())
+		}
+	}
+}
+
+func TestPlanApprovalAutomaticallySwitchesToAct(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.mode = agent.ModePlanOnly
+	m.state = stateConfirming
+	m.events = make(chan agent.Event)
+	reply := make(chan bool, 1)
+	m.plan = &agent.PlanApproval{Plan: "执行计划", Reply: reply}
+
+	if !strings.Contains(m.conversationView(), "自动进入 ACT") {
+		t.Fatalf("计划审批界面未显示: %q", m.conversationView())
+	}
+	next, cmd := m.updateConfirming(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	got := next.(Model)
+	if !<-reply {
+		t.Fatal("计划批准结果为 false")
+	}
+	if got.mode != agent.ModeAct || got.state != stateStreaming || got.plan != nil {
+		t.Fatalf("批准后 mode=%s state=%v plan=%#v", got.mode, got.state, got.plan)
+	}
+	if cmd == nil {
+		t.Fatal("批准计划后没有继续等待 Agent 事件")
+	}
+}
+
+func TestPlanRejectionKeepsPlanMode(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.mode = agent.ModePlanOnly
+	m.state = stateConfirming
+	m.events = make(chan agent.Event)
+	reply := make(chan bool, 1)
+	m.plan = &agent.PlanApproval{Plan: "执行计划", Reply: reply}
+
+	next, _ := m.updateConfirming(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	got := next.(Model)
+	if <-reply {
+		t.Fatal("计划拒绝结果为 true")
+	}
+	if got.mode != agent.ModePlanOnly || got.state != stateStreaming {
+		t.Fatalf("拒绝后 mode=%s state=%v", got.mode, got.state)
+	}
+}
+
+func TestToolSummaryLimits(t *testing.T) {
+	t.Parallel()
+	if got := truncateText(strings.Repeat("a", 3000), 2048); len(got) > 2048 {
+		t.Fatalf("参数摘要长度 = %d", len(got))
+	}
+	if got := truncateText(strings.Repeat("中", 600), 500); len(got) > 500 || strings.ToValidUTF8(got, "") != got {
+		t.Fatalf("结果摘要不是 500 字节内的合法 UTF-8: %q", got)
+	}
+}
+
+func TestCtrlCCancelsWhileConfirming(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.state = stateConfirming
+	runCtx, runCancel := context.WithCancel(m.ctx)
+	m.runCancel = runCancel
+	m.events = make(chan agent.Event)
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("Ctrl+C 没有等待取消事件")
+	}
+	select {
+	case <-runCtx.Done():
+	default:
+		t.Fatal("Ctrl+C 没有取消 agent context")
+	}
+	if next.(Model).ctx.Err() != nil {
+		t.Fatal("运行中 Ctrl+C 不应取消 TUI 主 context")
+	}
+}
+
+func TestCtrlCCancelsWhileStreamingWithoutSecondEventWait(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.state = stateStreaming
+	runCtx, runCancel := context.WithCancel(m.ctx)
+	m.runCancel = runCancel
+	m.events = make(chan agent.Event)
+
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd != nil {
+		t.Fatal("streaming 已有事件等待，Ctrl+C 不应再启动第二个等待")
+	}
+	select {
+	case <-runCtx.Done():
+	default:
+		t.Fatal("Ctrl+C 没有取消 agent context")
+	}
+	if next.(Model).ctx.Err() != nil {
+		t.Fatal("运行中 Ctrl+C 不应取消 TUI 主 context")
+	}
+}
+
+func TestPlanAndActCommandsOnlySwitchIdleMode(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.textarea.SetValue("/plan")
+	next, _ := m.submit()
+	planned := next.(Model)
+	if planned.mode != agent.ModePlanOnly || planned.state != stateIdle {
+		t.Fatalf("/plan 后 mode=%s state=%v", planned.mode, planned.state)
+	}
+	if !strings.Contains(planned.statusBar(), "PLAN") {
+		t.Fatalf("状态栏未显示 PLAN: %q", planned.statusBar())
+	}
+
+	planned.textarea.SetValue("/act")
+	next, _ = planned.submit()
+	active := next.(Model)
+	if active.mode != agent.ModeAct || active.state != stateIdle {
+		t.Fatalf("/act 后 mode=%s state=%v", active.mode, active.state)
+	}
+}
+
+func TestIdleCtrlCExits(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("idle Ctrl+C 没有退出命令")
+	}
+	select {
+	case <-next.(Model).ctx.Done():
+	default:
+		t.Fatal("idle Ctrl+C 没有取消主 context")
+	}
+}
+
+func TestThinkingStateDoesNotEnterReply(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.state = stateStreaming
+	m.events = make(chan agent.Event)
+	next, _ := m.updateStreaming(agentEventMsg(agent.Event{
+		Kind: agent.EventThinkingDelta, Text: "内部分析", Iteration: 1,
+	}))
+	got := next.(Model)
+	if !got.thinking || got.curReply != "" {
+		t.Fatalf("thinking=%v reply=%q", got.thinking, got.curReply)
+	}
+	if !strings.Contains(got.conversationView(), "Thinking") {
+		t.Fatalf("thinking 状态未显示: %q", got.conversationView())
+	}
+}
+
+func TestCacheUsageBlockOnlyUsesReportedValues(t *testing.T) {
+	t.Parallel()
+	got := cacheUsageBlock(llm.Usage{
+		CacheReadInputTokens: 80, CacheCreationInputTokens: 20,
+	}, 80)
+	if !strings.Contains(got, "read 80") || !strings.Contains(got, "write 20") {
+		t.Fatalf("缓存展示 = %q", got)
+	}
+}
+
+func TestProviderListDoesNotExposeAPIKey(t *testing.T) {
+	t.Parallel()
+	registry, executor := testRuntime()
+	m := New([]config.ProviderConfig{
+		{Name: "one", Protocol: "openai", Model: "model-one", APIKey: "secret-one"},
+		{Name: "two", Protocol: "anthropic", Model: "model-two", APIKey: "secret-two"},
+	}, "banner", registry, executor)
+	view := m.View().Content
+	if strings.Contains(view, "secret-one") || strings.Contains(view, "secret-two") {
+		t.Fatal("provider 列表泄露 api_key")
+	}
+}
+
+func TestSingleProviderHandlesWindowSize(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	got := next.(Model)
+	if got.width != 100 || got.height != 30 {
+		t.Fatalf("窗口尺寸 = %dx%d", got.width, got.height)
+	}
+}
+
+func TestSingleProviderStartsFocused(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	if !m.textarea.Focused() {
+		t.Fatal("单 provider 启动时输入框未聚焦")
+	}
+}
+
+func testModel() Model {
+	registry, executor := testRuntime()
+	return New([]config.ProviderConfig{{
+		Name: "fake", Protocol: "openai", Model: "fake-model", APIKey: "placeholder",
+	}}, "banner", registry, executor)
+}
+
+func testRuntime() (*tool.Registry, *tool.Executor) {
+	registry := tool.NewRegistry()
+	_ = registry.Register(tool.NewSearchTools(registry))
+	executor, _ := tool.NewExecutor(registry)
+	return registry, executor
+}
