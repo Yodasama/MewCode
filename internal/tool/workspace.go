@@ -38,40 +38,66 @@ func (w *Workspace) Root() string {
 }
 
 func (w *Workspace) ResolveExisting(toolName, userPath string) (string, error) {
+	resolved, _, err := w.InspectExisting(toolName, userPath)
+	return resolved, err
+}
+
+// InspectExisting 解析现有目标，并返回规范化的工作区相对路径。
+func (w *Workspace) InspectExisting(toolName, userPath string) (string, string, error) {
 	candidate, err := w.lexicalPath(toolName, userPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", newToolError(toolName, ErrNotFound, "目标不存在", err)
+			return "", "", newToolError(toolName, ErrNotFound, "目标不存在", err)
 		}
-		return "", newToolError(toolName, ErrExecutionFailed, "无法解析目标路径", err)
+		return "", "", newToolError(toolName, ErrExecutionFailed, "无法解析目标路径", err)
 	}
 	if !w.contains(resolved) {
-		return "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
+		return "", "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
 	}
-	return resolved, nil
+	relative, err := w.relativeClean(resolved)
+	if err != nil {
+		return "", "", err
+	}
+	if protectedRead(toolName, relative) {
+		return "", "", newToolError(toolName, ErrPathDenied, "目标是 MewCode 受保护配置", nil)
+	}
+	return resolved, relative, nil
 }
 
 func (w *Workspace) ResolveForWrite(toolName, userPath string) (string, error) {
+	resolved, _, err := w.InspectForWrite(toolName, userPath)
+	return resolved, err
+}
+
+// InspectForWrite 解析写入目标，并返回规范化的工作区相对路径。
+func (w *Workspace) InspectForWrite(toolName, userPath string) (string, string, error) {
 	candidate, err := w.lexicalPath(toolName, userPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	if _, err := os.Lstat(candidate); err == nil {
 		resolved, resolveErr := filepath.EvalSymlinks(candidate)
 		if resolveErr != nil {
-			return "", newToolError(toolName, ErrExecutionFailed, "无法解析目标路径", resolveErr)
+			return "", "", newToolError(toolName, ErrExecutionFailed, "无法解析目标路径", resolveErr)
 		}
 		if !w.contains(resolved) {
-			return "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
+			return "", "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
 		}
-		return resolved, nil
+		relative, err := w.relativeClean(resolved)
+		if err != nil {
+			return "", "", err
+		}
+		if protectedWrite(relative) {
+			return "", "", newToolError(toolName, ErrPathDenied, "目标是受保护路径", nil)
+		}
+		return resolved, relative, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", newToolError(toolName, ErrExecutionFailed, "无法检查目标路径", err)
+		return "", "", newToolError(toolName, ErrExecutionFailed, "无法检查目标路径", err)
 	}
 
 	ancestor := filepath.Dir(candidate)
@@ -80,11 +106,11 @@ func (w *Workspace) ResolveForWrite(toolName, userPath string) (string, error) {
 		if _, err := os.Lstat(ancestor); err == nil {
 			break
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return "", newToolError(toolName, ErrExecutionFailed, "无法检查目标父目录", err)
+			return "", "", newToolError(toolName, ErrExecutionFailed, "无法检查目标父目录", err)
 		}
 		parent := filepath.Dir(ancestor)
 		if parent == ancestor {
-			return "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
+			return "", "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
 		}
 		suffix = append(suffix, filepath.Base(ancestor))
 		ancestor = parent
@@ -92,19 +118,26 @@ func (w *Workspace) ResolveForWrite(toolName, userPath string) (string, error) {
 
 	resolvedAncestor, err := filepath.EvalSymlinks(ancestor)
 	if err != nil {
-		return "", newToolError(toolName, ErrExecutionFailed, "无法解析目标父目录", err)
+		return "", "", newToolError(toolName, ErrExecutionFailed, "无法解析目标父目录", err)
 	}
 	if !w.contains(resolvedAncestor) {
-		return "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
+		return "", "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
 	}
 	for i := len(suffix) - 1; i >= 0; i-- {
 		resolvedAncestor = filepath.Join(resolvedAncestor, suffix[i])
 	}
 	resolved := filepath.Join(resolvedAncestor, filepath.Base(candidate))
 	if !w.contains(resolved) {
-		return "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
+		return "", "", newToolError(toolName, ErrPathDenied, "目标路径超出工作目录", nil)
 	}
-	return resolved, nil
+	relative, err := w.relativeClean(resolved)
+	if err != nil {
+		return "", "", err
+	}
+	if protectedWrite(relative) {
+		return "", "", newToolError(toolName, ErrPathDenied, "目标是受保护路径", nil)
+	}
+	return resolved, relative, nil
 }
 
 func (w *Workspace) Relative(path string) (string, error) {
@@ -144,6 +177,12 @@ func (w *Workspace) Walk(
 		relative, err := w.Relative(path)
 		if err != nil {
 			return err
+		}
+		if protectedRead(toolName, relative) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		return fn(path, relative, entry)
 	})
@@ -227,6 +266,26 @@ func (w *Workspace) contains(path string) bool {
 		return false
 	}
 	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+func (w *Workspace) relativeClean(path string) (string, error) {
+	relative, err := filepath.Rel(w.root, filepath.Clean(path))
+	if err != nil {
+		return "", newToolError("", ErrPathDenied, "无法计算工作区相对路径", err)
+	}
+	return filepath.ToSlash(relative), nil
+}
+
+func protectedRead(toolName, relative string) bool {
+	relative = filepath.ToSlash(filepath.Clean(relative))
+	return relative == ".mewcode/config.yaml" &&
+		(toolName == "read_file" || toolName == "grep" || toolName == "glob")
+}
+
+func protectedWrite(relative string) bool {
+	relative = filepath.ToSlash(filepath.Clean(relative))
+	return relative == ".mewcode/config.yaml" ||
+		relative == ".git" || strings.HasPrefix(relative, ".git/")
 }
 
 func regularFile(toolName, path string) (fs.FileInfo, error) {

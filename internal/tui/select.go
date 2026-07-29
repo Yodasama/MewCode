@@ -43,7 +43,7 @@ func (m Model) updateSelecting(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Println(errorBlock(fmt.Errorf("选择 provider 失败: %w", err), m.width))
 		}
 		m.provider = provider
-		m.agent, err = agent.New(provider, m.registry, m.executor)
+		m.agent, err = agent.New(provider, m.registry, m.executor, m.permissions)
 		if err != nil {
 			return m, tea.Println(errorBlock(fmt.Errorf("初始化 agent 失败: %w", err), m.width))
 		}

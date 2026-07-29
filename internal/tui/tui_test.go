@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"mewcode/internal/agent"
 	"mewcode/internal/config"
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 	"mewcode/internal/tool"
 )
 
@@ -117,28 +119,79 @@ func TestAltEnterAddsNewline(t *testing.T) {
 func TestApprovalDefaultsToDenyAndAllowsY(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		key     tea.KeyPressMsg
-		allowed bool
+		key  tea.KeyPressMsg
+		want permission.ApprovalChoice
 	}{
-		{key: tea.KeyPressMsg{Code: tea.KeyEnter}, allowed: false},
-		{key: tea.KeyPressMsg{Code: tea.KeyEsc}, allowed: false},
-		{key: tea.KeyPressMsg{Code: 'n', Text: "n"}, allowed: false},
-		{key: tea.KeyPressMsg{Code: 'N', Text: "N"}, allowed: false},
-		{key: tea.KeyPressMsg{Code: 'y', Text: "y"}, allowed: true},
-		{key: tea.KeyPressMsg{Code: 'Y', Text: "Y"}, allowed: true},
+		{key: tea.KeyPressMsg{Code: tea.KeyEnter}, want: permission.ApprovalDeny},
+		{key: tea.KeyPressMsg{Code: tea.KeyEsc}, want: permission.ApprovalDeny},
+		{key: tea.KeyPressMsg{Code: 'n', Text: "n"}, want: permission.ApprovalDeny},
+		{key: tea.KeyPressMsg{Code: 'N', Text: "N"}, want: permission.ApprovalDeny},
+		{key: tea.KeyPressMsg{Code: 'y', Text: "y"}, want: permission.ApprovalOnce},
+		{key: tea.KeyPressMsg{Code: 's', Text: "s"}, want: permission.ApprovalSession},
+		{key: tea.KeyPressMsg{Code: 'p', Text: "p"}, want: permission.ApprovalProject},
+		{key: tea.KeyPressMsg{Code: 'g', Text: "g"}, want: permission.ApprovalGlobal},
 	} {
 		m := testModel()
-		reply := make(chan bool, 1)
+		reply := make(chan permission.ApprovalChoice, 1)
 		m.state = stateConfirming
 		m.events = make(chan agent.Event)
 		m.approval = &agent.ApprovalRequest{Reply: reply}
 		next, _ := m.updateConfirming(test.key)
-		if got := <-reply; got != test.allowed {
+		if got := <-reply; got != test.want {
 			t.Fatalf("按键 %q 的审批结果 = %v", test.key.String(), got)
 		}
 		if next.(Model).state != stateStreaming {
 			t.Fatalf("按键 %q 后未恢复执行状态", test.key.String())
 		}
+	}
+}
+
+func TestPermissionCommandChangesSessionMode(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	workspace, err := tool.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := permission.NewManager(
+		workspace, t.TempDir(), permission.Config{}, permission.Config{},
+		"", filepath.Join(root, ".mewcode", "config.yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := testModel()
+	m.permissions = manager
+	m.textarea.SetValue("/permissions strict")
+	next, _ := m.submit()
+	if got := manager.Mode(); got != permission.ModeStrict {
+		t.Fatalf("权限模式 = %s", got)
+	}
+	if !strings.Contains(next.(Model).statusBar(), "STRICT") {
+		t.Fatalf("状态栏未显示 STRICT: %q", next.(Model).statusBar())
+	}
+}
+
+func TestInvalidPermissionCommandKeepsMode(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	workspace, err := tool.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := permission.NewManager(
+		workspace, t.TempDir(), permission.Config{}, permission.Config{},
+		"", filepath.Join(root, ".mewcode", "config.yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := testModel()
+	m.permissions = manager
+	m.textarea.SetValue("/permissions unsafe")
+	m.submit()
+	if got := manager.Mode(); got != permission.ModeDefault {
+		t.Fatalf("非法命令改变了权限模式: %s", got)
 	}
 }
 

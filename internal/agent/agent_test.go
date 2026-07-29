@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 	"mewcode/internal/prompt"
 	"mewcode/internal/tool"
 )
@@ -194,7 +196,7 @@ func TestRunRequiresApprovalAndReturnsDenial(t *testing.T) {
 	denied := false
 	for event := range runner.Run(context.Background(), nil, "写文件") {
 		if event.Kind == EventApprovalRequired {
-			event.Approval.Reply <- false
+			event.Approval.Reply <- permission.ApprovalDeny
 		}
 		if event.Kind == EventToolResult &&
 			event.ToolResult != nil &&
@@ -235,11 +237,68 @@ func TestRunExecutesWriteAfterApproval(t *testing.T) {
 
 	for event := range runner.Run(context.Background(), nil, "写文件") {
 		if event.Kind == EventApprovalRequired {
-			event.Approval.Reply <- true
+			event.Approval.Reply <- permission.ApprovalOnce
 		}
 	}
 	if write.executions != 1 {
 		t.Fatalf("write_file 执行次数 = %d", write.executions)
+	}
+}
+
+func TestHardDeniedCommandSkipsApprovalHooksAndExecutor(t *testing.T) {
+	t.Parallel()
+	workspace, err := tool.NewWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := permission.NewManager(
+		workspace, t.TempDir(), permission.Config{},
+		permission.Config{Mode: permission.ModePermissive},
+		"", filepath.Join(workspace.Root(), ".mewcode", "config.yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bash := &stubTool{name: "bash", output: "should not run"}
+	registry := tool.NewRegistry()
+	if err := registry.Register(bash); err != nil {
+		t.Fatal(err)
+	}
+	executor, err := tool.NewExecutor(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor.SetGuard(manager)
+	a := &Agent{registry: registry, executor: executor, permissions: manager}
+	hooks := 0
+	events := make(chan Event, 4)
+	results, cancelled := a.executeCalls(
+		context.Background(),
+		[]llm.ToolCall{{
+			ID: "danger", Name: "bash",
+			Arguments: json.RawMessage(`{"command":"rm -rf ."}`),
+		}},
+		map[string]bool{"bash": true},
+		RunOptions{Mode: ModeAct, Hooks: ToolHooks{
+			BeforeTool: func(context.Context, ToolExecution) error {
+				hooks++
+				return nil
+			},
+		}},
+		1,
+		events,
+	)
+	if cancelled || len(results) != 1 || !results[0].IsError {
+		t.Fatalf("hard deny 结果 = %#v, cancelled=%v", results, cancelled)
+	}
+	if bash.executions != 0 || hooks != 0 {
+		t.Fatalf("executions=%d hooks=%d", bash.executions, hooks)
+	}
+	for len(events) > 0 {
+		event := <-events
+		if event.Kind == EventApprovalRequired {
+			t.Fatal("hard deny 不应触发审批")
+		}
 	}
 }
 
@@ -468,7 +527,7 @@ func TestPlanApprovalContinuesActReActInSameRun(t *testing.T) {
 			event.Plan.Reply <- true
 		case EventApprovalRequired:
 			toolApprovals++
-			event.Approval.Reply <- true
+			event.Approval.Reply <- permission.ApprovalOnce
 		case EventFinalReply:
 			terminalEvents++
 			final = event.Turn

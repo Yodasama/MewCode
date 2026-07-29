@@ -10,6 +10,11 @@ import (
 type Executor struct {
 	registry       *Registry
 	defaultTimeout time.Duration
+	guard          ExecutionGuard
+}
+
+func (e *Executor) SetGuard(guard ExecutionGuard) {
+	e.guard = guard
 }
 
 func NewExecutor(registry *Registry) (*Executor, error) {
@@ -46,6 +51,11 @@ func (e *Executor) Execute(
 	t, err := e.registry.Get(name)
 	if err != nil {
 		return Result{}, err
+	}
+	if e.guard != nil {
+		if err := e.guard.Check(ctx, name, input); err != nil {
+			return Result{}, newToolError(name, ErrPathDenied, "安全策略拒绝执行", err)
+		}
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, timeout)

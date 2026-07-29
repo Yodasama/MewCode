@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 	"mewcode/internal/prompt"
 	"mewcode/internal/tool"
 )
@@ -59,9 +60,11 @@ const (
 )
 
 type ApprovalRequest struct {
-	Call    llm.ToolCall
-	Summary string
-	Reply   chan bool
+	Call     llm.ToolCall
+	Summary  string
+	Decision permission.Decision
+	Target   permission.CallTarget
+	Reply    chan permission.ApprovalChoice
 }
 
 type PlanApproval struct {
@@ -109,19 +112,34 @@ type Event struct {
 }
 
 type Agent struct {
-	provider llm.Provider
-	registry *tool.Registry
-	executor *tool.Executor
+	provider    llm.Provider
+	registry    *tool.Registry
+	executor    *tool.Executor
+	permissions *permission.Manager
 }
 
-func New(provider llm.Provider, registry *tool.Registry, executor *tool.Executor) (*Agent, error) {
+func New(
+	provider llm.Provider,
+	registry *tool.Registry,
+	executor *tool.Executor,
+	managers ...*permission.Manager,
+) (*Agent, error) {
 	if provider == nil || registry == nil || executor == nil {
 		return nil, fmt.Errorf("provider、registry 和 executor 不能为空")
+	}
+	if len(managers) > 1 {
+		return nil, fmt.Errorf("permission Manager 最多只能提供一个")
 	}
 	if _, err := registry.Get(tool.SearchToolsName); err != nil {
 		return nil, fmt.Errorf("缺少 %s 工具: %w", tool.SearchToolsName, err)
 	}
-	return &Agent{provider: provider, registry: registry, executor: executor}, nil
+	var manager *permission.Manager
+	if len(managers) == 1 {
+		manager = managers[0]
+	}
+	return &Agent{
+		provider: provider, registry: registry, executor: executor, permissions: manager,
+	}, nil
 }
 
 // Run 以默认 act 模式执行，保留 ch03 调用方式。
