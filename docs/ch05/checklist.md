@@ -15,7 +15,7 @@
 - [x] B1：存在协议无关 `instruction` role。
 - [x] B2：消息使用 `<system-reminder type="...">` 标签。
 - [x] B3：标签属性和正文完成安全转义。
-- [x] B4：OpenAI-compatible 映射为 system 消息。
+- [x] B4：OpenAI-compatible 映射为带标签的 user 消息，并由固定规则声明其运行时 instruction 语义。
 - [x] B5：Anthropic 映射为带标签的 user block。
 - [x] B6：instruction 不进入 Trace 和 Conversation。
 
@@ -80,6 +80,7 @@
 - [x] I5：真实响应返回缓存字段时能够观察到非零指标。
 - [-] I6：供应商已返回缓存字段，本次无需验证缺失字段的真实降级；零值路径由自动化测试覆盖。
 - [x] I7：`/exit` 正常退出并清理 tmux 会话。
+- [x] I8：OpenAI-compatible 后端能够从运行时 instruction 准确回答 cwd、OS/架构和 Git 分支，且不把环境提醒当作用户问题。
 
 ## 验收记录
 
@@ -87,11 +88,11 @@
 - Go 版本：`go1.26.5 darwin/arm64`
 - Provider：DeepSeek，`protocol: openai`，`deepseek-v4-flash`
 - 自动化结果：`gofmt`、全量 `go test ./... -race -count=1`、`go vet ./...`、`go build ./...` 均通过；未新增依赖，`go.mod` 与 `go.sum` 未修改。
-- 真实行为结果：最终构建先调用 `search_tools` 激活 `read_file`，随后并发读取 `hello.txt` 与 `note.txt` 并正确报告内容，全程未用 bash。plan-only 请求先发现并读取 `docs/ch05/spec.md`，随后输出计划和审批提示；拒绝后未修改工作区。
+- 真实行为结果：最终构建先调用 `search_tools` 激活 `read_file`，随后并发读取 `hello.txt` 与 `note.txt` 并正确报告内容，全程未用 bash。plan-only 请求先发现并读取 `docs/ch05/spec.md`，随后输出计划和审批提示；拒绝后未修改工作区。兼容修复后，模型无需调用工具即可准确回答 cwd `/Users/yida/项目/MewCode`、OS/架构 `darwin/arm64` 和 Git 分支 `fix/ch05-environment-instruction`。
 - 缓存结果：DeepSeek 真实流多轮返回非零缓存字段，TUI 显示过 `read 384, write 596`、`read 384, write 1486` 等指标，证明字段解析和展示链路生效。命中量由供应商决定，不作为行为正确性的判据。
 - 未通过项：无。
 - 外部阻塞项：I6 的真实缺失字段场景未发生；自动化已覆盖字段缺失零值降级。
 - 已知限制：
-  - 当前工作目录没有 `.git` 元数据，真实环境消息中的 Git 状态为 `unavailable`；临时 Git 工作树测试已覆盖分支和状态采集。
+  - Git 不可用或当前目录不是工作树时，环境消息中的 Git 状态降级为 `unavailable`；临时非 Git 目录测试已覆盖该路径。
   - Anthropic Messages API 没有独立 instruction 对话角色，因此动态 instruction 映射为带 `<system-reminder>` 标签的 user text block。
   - prompt cache 命中取决于供应商的最小 token、TTL 和淘汰策略；MewCode 只能稳定前缀、设置协议断点并报告真实字段。

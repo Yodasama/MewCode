@@ -131,7 +131,7 @@ func (p *openAIProvider) Stream(ctx context.Context, request StreamRequest) <-ch
 func openAIMessages(message Message) []openai.ChatCompletionMessageParamUnion {
 	switch message.Role {
 	case RoleInstruction:
-		return []openai.ChatCompletionMessageParamUnion{openai.SystemMessage(message.Content)}
+		return []openai.ChatCompletionMessageParamUnion{openai.UserMessage(message.Content)}
 	case RoleAssistant:
 		assistant := openai.AssistantMessage(message.Content)
 		if assistant.OfAssistant != nil {
