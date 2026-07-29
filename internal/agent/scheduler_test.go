@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 	"mewcode/internal/tool"
 )
 
@@ -128,7 +129,7 @@ func TestWriteIsBarrierForFollowingReads(t *testing.T) {
 			select {
 			case event := <-events:
 				if event.Approval != nil {
-					event.Approval.Reply <- true
+					event.Approval.Reply <- permission.ApprovalOnce
 				}
 			case <-stopEvents:
 				return

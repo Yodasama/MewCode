@@ -29,6 +29,11 @@ type ExecuteOptions struct {
 	Timeout *time.Duration
 }
 
+// ExecutionGuard 是 Executor 执行工具前的最后一道不可覆盖检查。
+type ExecutionGuard interface {
+	Check(context.Context, string, []byte) error
+}
+
 func decodeInput(toolName string, input json.RawMessage, dst any) error {
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()

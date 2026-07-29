@@ -9,6 +9,7 @@ import (
 
 	"mewcode/internal/agent"
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 )
 
 var (
@@ -55,6 +56,7 @@ func (m Model) statusBar() string {
 	if m.mode == agent.ModePlanOnly {
 		left += "  PLAN"
 	}
+	left += "  " + strings.ToUpper(string(m.permissionMode()))
 	right := m.provider.Model()
 	gap := max(m.width-lipgloss.Width(left)-lipgloss.Width(right), 1)
 	return statusStyle.Render(left + strings.Repeat(" ", gap) + right)
@@ -121,12 +123,15 @@ func cacheUsageBlock(usage llm.Usage, width int) string {
 	return statusStyle.Width(max(width-2, 18)).Render(message)
 }
 
-func modeBlock(mode agent.RunMode, width int) string {
+func modeBlock(mode agent.RunMode, permissionMode permission.Mode, width int) string {
 	label := "ACT"
 	if mode == agent.ModePlanOnly {
 		label = "PLAN"
 	}
-	return statusStyle.Width(max(width-2, 18)).Render("● Mode: " + label)
+	return statusStyle.Width(max(width-2, 18)).Render(
+		"● Mode: " + label + " · Permission: " +
+			strings.ToUpper(string(permissionMode)),
+	)
 }
 
 func cancelledBlock(err error, width int) string {
@@ -139,11 +144,21 @@ func cancelledBlock(err error, width int) string {
 
 func approvalBlock(approval *agent.ApprovalRequest, width int) string {
 	message := fmt.Sprintf(
-		"允许执行 %s？\n%s\n[y/N]",
+		"允许执行 %s？\n%s\n原因：%s（%s）\n"+
+			"[y] 本次 / [s] 会话 / [p] 项目 / [g] 全局 / [N] 拒绝",
 		approval.Call.Name,
 		truncateText(approval.Summary, 2048),
+		approval.Decision.Reason,
+		approval.Decision.Scope,
 	)
 	return inputStyle.Width(max(width-2, 18)).Render(message)
+}
+
+func (m Model) permissionMode() permission.Mode {
+	if m.permissions == nil {
+		return permission.ModeDefault
+	}
+	return m.permissions.Mode()
 }
 
 func planApprovalBlock(width int) string {

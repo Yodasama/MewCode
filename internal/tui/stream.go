@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"mewcode/internal/agent"
+	"mewcode/internal/permission"
 )
 
 type agentEventMsg agent.Event
@@ -44,6 +45,21 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.cancel()
 		return m, tea.Quit
 	}
+	if strings.HasPrefix(text, "/permissions") {
+		fields := strings.Fields(text)
+		if len(fields) != 2 || m.permissions == nil {
+			m.textarea.Reset()
+			return m, tea.Println(errorBlock(
+				fmt.Errorf("用法：/permissions strict|default|permissive"), m.width,
+			))
+		}
+		if err := m.permissions.SetMode(permission.Mode(fields[1])); err != nil {
+			m.textarea.Reset()
+			return m, tea.Println(errorBlock(err, m.width))
+		}
+		m.textarea.Reset()
+		return m, tea.Println(modeBlock(m.mode, m.permissionMode(), m.width))
+	}
 	if text == "/plan" || text == "/act" {
 		if text == "/plan" {
 			m.mode = agent.ModePlanOnly
@@ -51,7 +67,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			m.mode = agent.ModeAct
 		}
 		m.textarea.Reset()
-		return m, tea.Println(modeBlock(m.mode, m.width))
+		return m, tea.Println(modeBlock(m.mode, m.permissionMode(), m.width))
 	}
 	if m.agent == nil {
 		return m, tea.Println(errorBlock(fmt.Errorf("agent 尚未初始化"), m.width))
@@ -186,18 +202,32 @@ func (m Model) updateConfirming(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	key := strings.ToLower(keyMsg.String())
-	if key != "y" && key != "n" && key != "esc" && key != "enter" {
-		return m, nil
-	}
-	approved := key == "y"
 	if m.plan != nil {
+		if key != "y" && key != "n" && key != "esc" && key != "enter" {
+			return m, nil
+		}
+		approved := key == "y"
 		m.plan.Reply <- approved
 		m.plan = nil
 		if approved {
 			m.mode = agent.ModeAct
 		}
 	} else {
-		m.approval.Reply <- approved
+		choice := permission.ApprovalDeny
+		switch key {
+		case "y":
+			choice = permission.ApprovalOnce
+		case "s":
+			choice = permission.ApprovalSession
+		case "p":
+			choice = permission.ApprovalProject
+		case "g":
+			choice = permission.ApprovalGlobal
+		case "n", "esc", "enter":
+		default:
+			return m, nil
+		}
+		m.approval.Reply <- choice
 		m.approval = nil
 	}
 	m.state = stateStreaming

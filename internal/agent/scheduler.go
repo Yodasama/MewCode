@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 	"mewcode/internal/tool"
 )
 
@@ -100,6 +101,17 @@ func (a *Agent) executeReadBatch(
 			a.emitToolResult(ctx, events, options.Mode, iteration, indexed, result)
 			continue
 		}
+		if result, blocked := a.authorize(
+			ctx, indexed, options, iteration, batch.access, events,
+		); blocked {
+			if ctx.Err() != nil {
+				break
+			}
+			results[indexed.index] = result
+			set[indexed.index] = true
+			a.emitToolResult(ctx, events, options.Mode, iteration, indexed, result)
+			continue
+		}
 
 		callCopy := indexed.call
 		if !send(ctx, events, Event{
@@ -160,33 +172,19 @@ func (a *Agent) executeWrite(
 		a.emitToolResult(ctx, events, options.Mode, iteration, indexed, result)
 		return
 	}
-
-	approval := &ApprovalRequest{
-		Call: indexed.call, Summary: string(indexed.call.Arguments), Reply: make(chan bool, 1),
-	}
-	callCopy := indexed.call
-	if !send(ctx, events, Event{
-		Kind: EventApprovalRequired, State: StateWaitingApproval, Mode: options.Mode,
-		Iteration: iteration, CallIndex: indexed.index, Call: &callCopy, Approval: approval,
-	}) {
-		return
-	}
-	select {
-	case allowed := <-approval.Reply:
-		if !allowed {
-			result := llm.ToolResult{
-				ToolCallID: indexed.call.ID, Name: indexed.call.Name,
-				Output: "用户拒绝执行此工具", IsError: true,
-			}
-			results[indexed.index] = result
-			set[indexed.index] = true
-			a.emitToolResult(ctx, events, options.Mode, iteration, indexed, result)
+	if result, blocked := a.authorize(
+		ctx, indexed, options, iteration, tool.AccessWrite, events,
+	); blocked {
+		if ctx.Err() != nil {
 			return
 		}
-	case <-ctx.Done():
+		results[indexed.index] = result
+		set[indexed.index] = true
+		a.emitToolResult(ctx, events, options.Mode, iteration, indexed, result)
 		return
 	}
 
+	callCopy := indexed.call
 	if !send(ctx, events, Event{
 		Kind: EventToolCallStarted, State: StateExecutingWrites, Mode: options.Mode,
 		Iteration: iteration, CallIndex: indexed.index, Call: &callCopy,
@@ -226,6 +224,80 @@ func (a *Agent) preflight(
 			IsError: true,
 		}, true
 	}
+	return llm.ToolResult{}, false
+}
+
+func (a *Agent) authorize(
+	ctx context.Context,
+	indexed indexedCall,
+	options RunOptions,
+	iteration int,
+	access tool.AccessMode,
+	events chan<- Event,
+) (llm.ToolResult, bool) {
+	call := indexed.call
+	decision := permission.Decision{
+		Action: permission.ActionAllow,
+		Scope:  permission.ScopeMode,
+		Reason: "兼容默认读取策略",
+	}
+	target := permission.CallTarget{
+		Tool: call.Name, Summary: string(call.Arguments),
+	}
+	if a.permissions != nil {
+		decision, target = a.permissions.Evaluate(call.Name, call.Arguments)
+	} else if access == tool.AccessWrite {
+		decision.Action = permission.ActionAsk
+		decision.Reason = "写工具默认需要用户确认"
+	}
+
+	switch decision.Action {
+	case permission.ActionDeny:
+		return llm.ToolResult{
+			ToolCallID: call.ID, Name: call.Name,
+			Output: decision.Reason, IsError: true,
+		}, true
+	case permission.ActionAsk:
+		approval := &ApprovalRequest{
+			Call: call, Summary: target.Summary, Decision: decision, Target: target,
+			Reply: make(chan permission.ApprovalChoice, 1),
+		}
+		callCopy := call
+		if !send(ctx, events, Event{
+			Kind: EventApprovalRequired, State: StateWaitingApproval, Mode: options.Mode,
+			Iteration: iteration, CallIndex: indexed.index,
+			Call: &callCopy, Approval: approval,
+		}) {
+			return llm.ToolResult{}, true
+		}
+		var choice permission.ApprovalChoice
+		select {
+		case choice = <-approval.Reply:
+		case <-ctx.Done():
+			return llm.ToolResult{}, true
+		}
+		if choice == permission.ApprovalDeny || choice == "" {
+			return llm.ToolResult{
+				ToolCallID: call.ID, Name: call.Name,
+				Output: "用户拒绝执行此工具", IsError: true,
+			}, true
+		}
+		if a.permissions != nil {
+			if err := a.permissions.Apply(choice, target); err != nil {
+				return llm.ToolResult{
+					ToolCallID: call.ID, Name: call.Name,
+					Output: "保存权限规则失败：" + err.Error(), IsError: true,
+				}, true
+			}
+		}
+	case permission.ActionAllow:
+	default:
+		return llm.ToolResult{
+			ToolCallID: call.ID, Name: call.Name,
+			Output: "权限策略返回未知动作", IsError: true,
+		}, true
+	}
+
 	if options.Hooks.BeforeTool != nil {
 		err := options.Hooks.BeforeTool(ctx, ToolExecution{
 			Mode: options.Mode, Iteration: iteration, CallIndex: indexed.index, Call: call,

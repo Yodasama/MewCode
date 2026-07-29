@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"mewcode/internal/config"
+	"mewcode/internal/permission"
 	"mewcode/internal/prompt"
 	"mewcode/internal/tool"
 	"mewcode/internal/tui"
@@ -21,11 +22,11 @@ func main() {
 }
 
 func run() error {
-	configPath, err := findConfigPath()
+	projectConfigPath, globalConfigPath, err := findConfigPaths()
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(configPath)
+	cfg, err := config.LoadLayered(projectConfigPath, globalConfigPath)
 	if err != nil {
 		return err
 	}
@@ -36,6 +37,21 @@ func run() error {
 	workspace, err := tool.NewWorkspace(cwd)
 	if err != nil {
 		return fmt.Errorf("初始化工作区失败: %w", err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("获取用户目录失败: %w", err)
+	}
+	permissions, err := permission.NewManager(
+		workspace,
+		home,
+		cfg.GlobalPermissions,
+		cfg.ProjectPermissions,
+		globalConfigPath,
+		projectConfigPath,
+	)
+	if err != nil {
+		return fmt.Errorf("初始化权限策略失败: %w", err)
 	}
 	registry := tool.NewRegistry()
 	if err := tool.RegisterBuiltins(registry, workspace); err != nil {
@@ -48,24 +64,25 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("初始化工具执行器失败: %w", err)
 	}
+	executor.SetGuard(permissions)
 
-	model := tui.New(cfg.Providers, prompt.RenderBanner(version, cwd), registry, executor)
+	model := tui.New(
+		cfg.Providers, prompt.RenderBanner(version, cwd), registry, executor, permissions,
+	)
 	return model.Run()
 }
 
 func findConfigPath() (string, error) {
-	localPath := filepath.Join(".mewcode", "config.yaml")
+	localPath, globalPath, err := findConfigPaths()
+	if err != nil {
+		return "", err
+	}
 	if _, err := os.Stat(localPath); err == nil {
 		return localPath, nil
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("检查项目配置 %q 失败: %w", localPath, err)
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("获取用户目录失败: %w", err)
-	}
-	globalPath := filepath.Join(home, ".mewcode", "config.yaml")
 	if _, err := os.Stat(globalPath); err == nil {
 		return globalPath, nil
 	} else if !os.IsNotExist(err) {
@@ -77,4 +94,14 @@ func findConfigPath() (string, error) {
 		localPath,
 		globalPath,
 	)
+}
+
+func findConfigPaths() (string, string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", fmt.Errorf("获取用户目录失败: %w", err)
+	}
+	return filepath.Join(".mewcode", "config.yaml"),
+		filepath.Join(home, ".mewcode", "config.yaml"),
+		nil
 }

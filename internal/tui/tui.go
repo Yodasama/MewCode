@@ -16,6 +16,7 @@ import (
 	"mewcode/internal/config"
 	"mewcode/internal/conversation"
 	"mewcode/internal/llm"
+	"mewcode/internal/permission"
 	"mewcode/internal/tool"
 )
 
@@ -30,33 +31,34 @@ const (
 
 // Model 是 MewCode 的 Bubble Tea 状态。
 type Model struct {
-	state      sessionState
-	textarea   textarea.Model
-	spinner    spinner.Model
-	list       list.Model
-	renderer   *glamour.TermRenderer
-	providers  []config.ProviderConfig
-	provider   llm.Provider
-	agent      *agent.Agent
-	mode       agent.RunMode
-	registry   *tool.Registry
-	executor   *tool.Executor
-	conv       *conversation.Conversation
-	events     <-chan agent.Event
-	approval   *agent.ApprovalRequest
-	plan       *agent.PlanApproval
-	curReply   string
-	iteration  int
-	thinking   bool
-	turnStart  time.Time
-	elapsed    time.Duration
-	width      int
-	height     int
-	banner     string
-	ctx        context.Context
-	cancel     context.CancelFunc
-	runCancel  context.CancelFunc
-	startupErr error
+	state       sessionState
+	textarea    textarea.Model
+	spinner     spinner.Model
+	list        list.Model
+	renderer    *glamour.TermRenderer
+	providers   []config.ProviderConfig
+	provider    llm.Provider
+	agent       *agent.Agent
+	mode        agent.RunMode
+	registry    *tool.Registry
+	executor    *tool.Executor
+	permissions *permission.Manager
+	conv        *conversation.Conversation
+	events      <-chan agent.Event
+	approval    *agent.ApprovalRequest
+	plan        *agent.PlanApproval
+	curReply    string
+	iteration   int
+	thinking    bool
+	turnStart   time.Time
+	elapsed     time.Duration
+	width       int
+	height      int
+	banner      string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	runCancel   context.CancelFunc
+	startupErr  error
 }
 
 // New 创建 TUI model。
@@ -65,6 +67,7 @@ func New(
 	banner string,
 	registry *tool.Registry,
 	executor *tool.Executor,
+	managers ...*permission.Manager,
 ) Model {
 	ctx, cancel := context.WithCancel(context.Background())
 	input := textarea.New()
@@ -76,20 +79,25 @@ func New(
 	input.SetWidth(76)
 	input.Focus()
 
+	var permissions *permission.Manager
+	if len(managers) > 0 {
+		permissions = managers[0]
+	}
 	m := Model{
-		state:     stateIdle,
-		mode:      agent.ModeAct,
-		textarea:  input,
-		spinner:   spinner.New(spinner.WithSpinner(spinner.Dot)),
-		providers: providers,
-		registry:  registry,
-		executor:  executor,
-		conv:      &conversation.Conversation{},
-		width:     80,
-		height:    24,
-		banner:    banner,
-		ctx:       ctx,
-		cancel:    cancel,
+		state:       stateIdle,
+		mode:        agent.ModeAct,
+		textarea:    input,
+		spinner:     spinner.New(spinner.WithSpinner(spinner.Dot)),
+		providers:   providers,
+		registry:    registry,
+		executor:    executor,
+		permissions: permissions,
+		conv:        &conversation.Conversation{},
+		width:       80,
+		height:      24,
+		banner:      banner,
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	m.rebuildRenderer()
 
@@ -99,7 +107,7 @@ func New(
 	} else if len(providers) == 1 {
 		m.provider, m.startupErr = llm.New(providers[0])
 		if m.startupErr == nil {
-			m.agent, m.startupErr = agent.New(m.provider, registry, executor)
+			m.agent, m.startupErr = agent.New(m.provider, registry, executor, permissions)
 		}
 	} else {
 		m.startupErr = fmt.Errorf("providers 不能为空")

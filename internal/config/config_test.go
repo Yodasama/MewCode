@@ -58,6 +58,31 @@ func TestLoad(t *testing.T) {
 `,
 			wantErr: "field extra not found",
 		},
+		{
+			name: "权限未知字段",
+			content: `providers:
+  - name: test
+    protocol: openai
+    model: test-model
+    api_key: placeholder
+permissions:
+  mode: default
+  extra: value
+`,
+			wantErr: "field extra not found",
+		},
+		{
+			name: "非法权限模式",
+			content: `providers:
+  - name: test
+    protocol: openai
+    model: test-model
+    api_key: placeholder
+permissions:
+  mode: unsafe
+`,
+			wantErr: "permissions.mode",
+		},
 	}
 
 	for _, tt := range tests {
@@ -90,5 +115,77 @@ func TestLoadMissingFile(t *testing.T) {
 	_, err := Load(filepath.Join(t.TempDir(), "missing.yaml"))
 	if err == nil || !strings.Contains(err.Error(), "读取配置") {
 		t.Fatalf("Load() error = %v，期望文件读取错误", err)
+	}
+}
+
+func TestLoadLayeredUsesProjectProvidersAndKeepsPermissionScopes(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	globalPath := filepath.Join(root, "global.yaml")
+	projectPath := filepath.Join(root, "project.yaml")
+	if err := os.WriteFile(globalPath, []byte(`providers:
+  - name: global
+    protocol: openai
+    model: global-model
+    api_key: placeholder
+permissions:
+  mode: strict
+  rules:
+    - tool: bash
+      action: deny
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectPath, []byte(`providers:
+  - name: project
+    protocol: anthropic
+    model: project-model
+    api_key: placeholder
+permissions:
+  mode: permissive
+  rules:
+    - tool: read_file
+      path: "docs/**"
+      action: allow
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLayered(projectPath, globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Providers[0].Name != "project" {
+		t.Fatalf("provider = %s", cfg.Providers[0].Name)
+	}
+	if cfg.GlobalPermissions.Mode != "strict" ||
+		cfg.ProjectPermissions.Mode != "permissive" {
+		t.Fatalf("权限 scope 丢失: %#v", cfg)
+	}
+}
+
+func TestLoadLayeredAllowsPermissionsOnlyProject(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	globalPath := filepath.Join(root, "global.yaml")
+	projectPath := filepath.Join(root, "project.yaml")
+	if err := os.WriteFile(globalPath, []byte(`providers:
+  - name: global
+    protocol: openai
+    model: model
+    api_key: placeholder
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectPath, []byte(`permissions:
+  mode: strict
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLayered(projectPath, globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Providers[0].Name != "global" || cfg.ProjectPermissions.Mode != "strict" {
+		t.Fatalf("分层配置错误: %#v", cfg)
 	}
 }
