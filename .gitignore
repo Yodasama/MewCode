@@ -1,0 +1,26 @@
+# 本地 Provider 配置与凭据
+config.yaml
+.mewcode/config.yaml
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# 私钥、证书与常见凭据文件
+*.key
+*.pem
+*.p12
+*.pfx
+credentials.json
+secrets/
+
+# 本地系统与编辑器文件
+.DS_Store
+*.swp
+*.swo
+
+# 构建、测试与覆盖率产物
+/mewcode
+*.test
+coverage.out
+dist/
