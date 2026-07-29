@@ -81,7 +81,7 @@ func TestOpenAIStream(t *testing.T) {
 		t.Fatalf("固定系统提示词错误: %#v", first["content"])
 	}
 	instruction, ok := messages[1].(map[string]any)
-	if !ok || instruction["role"] != "system" ||
+	if !ok || instruction["role"] != "user" ||
 		!strings.Contains(instruction["content"].(string), `type="environment"`) {
 		t.Fatalf("instruction 映射错误: %#v", messages[1])
 	}

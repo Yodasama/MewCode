@@ -64,7 +64,7 @@ type Module struct {
 
 标签内容进行 XML 文本转义。Provider 映射：
 
-- OpenAI-compatible：映射为 `system` 消息，位于固定 System Prompt 之后。
+- OpenAI-compatible：映射为带标签的 `user` 消息，位于固定 System Prompt 之后。固定 System Prompt 明确声明该标签是运行时补充而不是用户问题，避免部分兼容后端忽略第二条 `system` 消息。
 - Anthropic：由于 Messages API 的对话角色限制，映射为带标签的 `user` text block。
 
 instruction 只参与当前请求，不加入 Trace 和 Conversation；模型不得把它当作用户问题复述或回答。
