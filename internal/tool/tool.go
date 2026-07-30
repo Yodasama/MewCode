@@ -21,6 +21,11 @@ type Tool interface {
 	Execute(ctx context.Context, input json.RawMessage) (Result, error)
 }
 
+// TimeoutTool 可为单个工具声明默认超时，不改变 Tool 的必需接口。
+type TimeoutTool interface {
+	Timeout() time.Duration
+}
+
 type Result struct {
 	Output string
 }

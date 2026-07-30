@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"mewcode/internal/config"
+	"mewcode/internal/mcp"
 	"mewcode/internal/permission"
 	"mewcode/internal/prompt"
 	"mewcode/internal/tool"
@@ -57,19 +59,36 @@ func run() error {
 	if err := tool.RegisterBuiltins(registry, workspace); err != nil {
 		return fmt.Errorf("注册内置工具失败: %w", err)
 	}
+	mcpManager, mcpStatuses, err := mcp.ConnectAndRegister(
+		context.Background(), cfg.MCPServers, registry, version,
+	)
+	if err != nil {
+		return fmt.Errorf("初始化 MCP client 失败: %w", err)
+	}
 	if err := registry.Register(tool.NewSearchTools(registry)); err != nil {
+		_ = mcpManager.Close()
 		return fmt.Errorf("注册工具搜索失败: %w", err)
 	}
 	executor, err := tool.NewExecutor(registry)
 	if err != nil {
+		_ = mcpManager.Close()
 		return fmt.Errorf("初始化工具执行器失败: %w", err)
 	}
 	executor.SetGuard(permissions)
 
+	banner := prompt.RenderBanner(version, cwd)
+	if len(mcpStatuses) > 0 {
+		banner += "\n" + mcp.StatusSummary(mcpStatuses)
+	}
 	model := tui.New(
-		cfg.Providers, prompt.RenderBanner(version, cwd), registry, executor, permissions,
+		cfg.Providers, banner, registry, executor, permissions,
 	)
-	return model.Run()
+	runErr := model.Run()
+	closeErr := mcpManager.Close()
+	if runErr != nil {
+		return runErr
+	}
+	return closeErr
 }
 
 func findConfigPath() (string, error) {

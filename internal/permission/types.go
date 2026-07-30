@@ -87,6 +87,8 @@ var knownTools = map[string]bool{
 	"bash":         true,
 }
 
+var mcpToolNamePattern = regexp.MustCompile(`^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+$`)
+
 func ValidateConfig(config Config) error {
 	if config.Mode != "" && !validMode(config.Mode) {
 		return fmt.Errorf("permissions.mode 必须是 strict、default 或 permissive")
@@ -119,7 +121,7 @@ func compileRule(rule Rule) (compiledRule, error) {
 	rule.Tool = strings.TrimSpace(rule.Tool)
 	rule.Path = strings.TrimSpace(rule.Path)
 	rule.Command = strings.TrimSpace(rule.Command)
-	if !knownTools[rule.Tool] {
+	if !knownTools[rule.Tool] && !mcpToolNamePattern.MatchString(rule.Tool) {
 		return compiledRule{}, fmt.Errorf("tool %q 不受支持", rule.Tool)
 	}
 	if rule.Action != ActionAllow && rule.Action != ActionDeny && rule.Action != ActionAsk {

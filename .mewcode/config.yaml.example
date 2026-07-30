@@ -12,3 +12,21 @@ providers:
     base_url: ""
     api_key: replace-with-your-api-key
     thinking: false
+
+# 项目与全局 mcp_servers 按名称合并，同名配置由项目覆盖。
+# ${ENV_VAR} 在启动时从环境变量展开，缺失时该 server 会标记为不可用。
+mcp_servers:
+  local-example:
+    transport: stdio
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-everything"]
+    env:
+      EXAMPLE_TOKEN: "${EXAMPLE_TOKEN}"
+    timeout: 30s
+
+  remote-example:
+    transport: streamable_http
+    url: https://example.com/mcp
+    headers:
+      Authorization: "Bearer ${MCP_TOKEN}"
+    timeout: 30s
