@@ -27,8 +27,9 @@ func newOpenAIProvider(cfg config.ProviderConfig) *openAIProvider {
 	return &openAIProvider{cfg: cfg, client: openai.NewClient(opts...)}
 }
 
-func (p *openAIProvider) Name() string  { return p.cfg.Name }
-func (p *openAIProvider) Model() string { return p.cfg.Model }
+func (p *openAIProvider) Name() string         { return p.cfg.Name }
+func (p *openAIProvider) Model() string        { return p.cfg.Model }
+func (p *openAIProvider) ContextWindow() int64 { return p.cfg.ContextWindow }
 
 func (p *openAIProvider) Stream(ctx context.Context, request StreamRequest) <-chan StreamEvent {
 	events := make(chan StreamEvent)
@@ -38,7 +39,7 @@ func (p *openAIProvider) Stream(ctx context.Context, request StreamRequest) <-ch
 		params := openai.ChatCompletionNewParams{
 			Model: openai.ChatModel(p.cfg.Model),
 			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.SystemMessage(prompt.SystemPrompt),
+				openai.SystemMessage(requestSystemPrompt(request)),
 			},
 			StreamOptions: openai.ChatCompletionStreamOptionsParam{
 				IncludeUsage: param.NewOpt(true),

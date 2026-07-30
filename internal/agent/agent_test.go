@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"mewcode/internal/compact"
 	"mewcode/internal/llm"
 	"mewcode/internal/permission"
 	"mewcode/internal/prompt"
@@ -40,6 +42,40 @@ type repeatingProvider struct {
 	mu                sync.Mutex
 	calls             int
 	toolCallsPerReply int
+}
+
+type compactingProvider struct {
+	mu       sync.Mutex
+	requests []llm.StreamRequest
+}
+
+func (p *compactingProvider) Name() string         { return "compact" }
+func (p *compactingProvider) Model() string        { return "compact-model" }
+func (p *compactingProvider) ContextWindow() int64 { return 1 }
+func (p *compactingProvider) Stream(
+	_ context.Context,
+	request llm.StreamRequest,
+) <-chan llm.StreamEvent {
+	p.mu.Lock()
+	p.requests = append(p.requests, request)
+	p.mu.Unlock()
+	completion := llm.Completion{
+		Message: llm.Message{Role: llm.RoleAssistant, Content: "完成"},
+		Usage:   llm.Usage{InputTokens: 20, OutputTokens: 2},
+	}
+	if request.SystemPrompt == prompt.CompactionSystemPrompt {
+		completion = llm.Completion{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: agentSummaryResponse(),
+			},
+			Usage: llm.Usage{InputTokens: 10, OutputTokens: 1},
+		}
+	}
+	events := make(chan llm.StreamEvent, 1)
+	events <- llm.StreamEvent{Done: &completion}
+	close(events)
+	return events
 }
 
 func (p *repeatingProvider) Name() string  { return "repeat" }
@@ -170,6 +206,150 @@ func TestRunSearchesActivatesAndExecutesTool(t *testing.T) {
 	if hasReminder(provider.requests[2], prompt.ReminderToolsAvailable, "read_file") {
 		t.Fatal("工具上线提醒被重复注入")
 	}
+}
+
+func TestAutomaticCompactionReplacesHistoryAndKeepsCurrentTrace(t *testing.T) {
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.NewSearchTools(registry)); err != nil {
+		t.Fatal(err)
+	}
+	executor, err := tool.NewExecutor(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &compactingProvider{}
+	runner, err := New(provider, registry, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []llm.Message{{
+		Role: llm.RoleUser, Content: "必须逐字保留的旧请求",
+	}}
+	var terminal *TurnResult
+	var compactionEvents int
+	for event := range runner.Run(context.Background(), history, "当前请求") {
+		if event.Kind == EventCompaction {
+			compactionEvents++
+		}
+		if event.Kind == EventFinalReply {
+			terminal = event.Turn
+		}
+	}
+	if terminal == nil || !terminal.HistoryChanged ||
+		len(terminal.History) != 2 || len(terminal.Trace) != 2 {
+		t.Fatalf("压缩终态 = %#v", terminal)
+	}
+	if terminal.Trace[0].Content != "当前请求" ||
+		terminal.Trace[1].Content != "完成" {
+		t.Fatalf("当前 trace 被摘要: %#v", terminal.Trace)
+	}
+	if !strings.Contains(terminal.History[0].Content, "必须逐字保留的旧请求") {
+		t.Fatalf("旧用户原话未保留: %#v", terminal.History)
+	}
+	if terminal.Usage.InputTokens != 30 || compactionEvents != 2 {
+		t.Fatalf("Usage=%#v compaction events=%d", terminal.Usage, compactionEvents)
+	}
+	if len(provider.requests) != 2 {
+		t.Fatalf("Provider 请求数 = %d", len(provider.requests))
+	}
+	if provider.requests[0].SystemPrompt != prompt.CompactionSystemPrompt ||
+		len(provider.requests[0].Tools) != 0 {
+		t.Fatalf("第一个请求不是无工具摘要: %#v", provider.requests[0])
+	}
+	mainRequest := provider.requests[1]
+	if mainRequest.SystemPrompt != "" ||
+		mainRequest.Messages[len(mainRequest.Messages)-1].Content != "当前请求" {
+		t.Fatalf("主请求未保留当前用户消息: %#v", mainRequest)
+	}
+}
+
+func TestToolResultPreventionRunsBeforeNextProviderRequest(t *testing.T) {
+	registry := tool.NewRegistry()
+	largeOutput := strings.Repeat("large-result-", compact.ToolResultMaxBytes)
+	read := &stubTool{name: "read_file", output: largeOutput}
+	if err := registry.Register(read); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(tool.NewSearchTools(registry)); err != nil {
+		t.Fatal(err)
+	}
+	executor, err := tool.NewExecutor(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &scriptedProvider{responses: []llm.Completion{
+		{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+			ID: "search", Name: "search_tools",
+			Arguments: json.RawMessage(`{"query":"read_file"}`),
+		}}}},
+		{Message: llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+			ID: "read", Name: "read_file", Arguments: json.RawMessage(`{}`),
+		}}}},
+		{Message: llm.Message{Role: llm.RoleAssistant, Content: "完成"}},
+	}}
+	runner, err := New(provider, registry, executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	runner.compactor, err = compact.NewManager(provider, root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var terminal *TurnResult
+	for event := range runner.Run(context.Background(), nil, "读取大结果") {
+		if event.Kind == EventFinalReply {
+			terminal = event.Turn
+		}
+	}
+	if terminal == nil || len(provider.requests) != 3 {
+		t.Fatalf("终态=%#v Provider 请求=%d", terminal, len(provider.requests))
+	}
+	var stored llm.ToolResult
+	for _, message := range provider.requests[2].Messages {
+		for _, result := range message.ToolResults {
+			if result.Name == "read_file" {
+				stored = result
+			}
+		}
+	}
+	if stored.StoredPath == "" || !strings.Contains(stored.Output, "完整工具结果已存盘") {
+		t.Fatalf("第三次请求未使用存盘预览: %#v", stored)
+	}
+	content, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(stored.StoredPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != largeOutput {
+		t.Fatal("Agent 存盘内容不完整")
+	}
+	foundInTrace := false
+	for _, message := range terminal.Trace {
+		for _, result := range message.ToolResults {
+			if result.Name == "read_file" && result.StoredPath == stored.StoredPath {
+				foundInTrace = true
+			}
+		}
+	}
+	if !foundInTrace {
+		t.Fatalf("存盘结果未写回终态 trace: %#v", terminal.Trace)
+	}
+}
+
+func agentSummaryResponse() string {
+	headings := []string{
+		"主要请求", "关键概念", "文件与代码", "错误与修复", "解决过程",
+		"用户原话", "待办", "当前工作", "下一步",
+	}
+	var builder strings.Builder
+	builder.WriteString("<analysis_draft>草稿</analysis_draft>\n<summary>\n")
+	for _, heading := range headings {
+		builder.WriteString("## ")
+		builder.WriteString(heading)
+		builder.WriteString("\n内容\n")
+	}
+	builder.WriteString("</summary>")
+	return builder.String()
 }
 
 func TestRunRequiresApprovalAndReturnsDenial(t *testing.T) {

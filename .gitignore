@@ -1,6 +1,7 @@
 # 本地 Provider 配置与凭据
 config.yaml
 .mewcode/config.yaml
+.mewcode/tool-results/
 .env
 .env.*
 !.env.example

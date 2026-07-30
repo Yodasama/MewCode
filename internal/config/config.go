@@ -32,12 +32,13 @@ type LayeredConfig struct {
 
 // ProviderConfig 描述一个 LLM 供应商配置。
 type ProviderConfig struct {
-	Name     string `yaml:"name"`
-	Protocol string `yaml:"protocol"`
-	Model    string `yaml:"model"`
-	BaseURL  string `yaml:"base_url"`
-	APIKey   string `yaml:"api_key"`
-	Thinking bool   `yaml:"thinking"`
+	Name          string `yaml:"name"`
+	Protocol      string `yaml:"protocol"`
+	Model         string `yaml:"model"`
+	BaseURL       string `yaml:"base_url"`
+	APIKey        string `yaml:"api_key"`
+	Thinking      bool   `yaml:"thinking"`
+	ContextWindow int64  `yaml:"context_window,omitempty"`
 }
 
 // Duration 支持在 YAML 中使用 30s、2m 等 Go duration 格式。
@@ -115,6 +116,8 @@ func validateProviders(providers []ProviderConfig) error {
 			return fmt.Errorf("%s.model 不能为空", prefix)
 		case strings.TrimSpace(provider.APIKey) == "":
 			return fmt.Errorf("%s.api_key 不能为空", prefix)
+		case provider.ContextWindow < 0:
+			return fmt.Errorf("%s.context_window 不能为负数", prefix)
 		}
 	}
 	return nil

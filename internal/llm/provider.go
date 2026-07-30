@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"mewcode/internal/config"
+	"mewcode/internal/prompt"
 )
 
 const (
@@ -28,10 +29,12 @@ type ToolCall struct {
 }
 
 type ToolResult struct {
-	ToolCallID string
-	Name       string
-	Output     string
-	IsError    bool
+	ToolCallID    string
+	Name          string
+	Output        string
+	IsError       bool
+	StoredPath    string
+	OriginalBytes int
 }
 
 type ReasoningBlock struct {
@@ -48,11 +51,14 @@ type Message struct {
 	Reasoning        []ReasoningBlock
 	ToolCalls        []ToolCall
 	ToolResults      []ToolResult
+	Synthetic        bool
+	VerbatimUsers    []string
 }
 
 type StreamRequest struct {
-	Messages []Message
-	Tools    []ToolDefinition
+	Messages     []Message
+	Tools        []ToolDefinition
+	SystemPrompt string
 	// AdditionalInstruction 为 ch04 兼容字段。新代码应使用 RoleInstruction 消息。
 	AdditionalInstruction string
 }
@@ -98,6 +104,11 @@ type Provider interface {
 	Stream(context.Context, StreamRequest) <-chan StreamEvent
 }
 
+// ContextWindowProvider 可选暴露模型上下文窗口；零表示未配置。
+type ContextWindowProvider interface {
+	ContextWindow() int64
+}
+
 // New 根据配置创建对应协议的 provider。
 func New(cfg config.ProviderConfig) (Provider, error) {
 	switch cfg.Protocol {
@@ -108,6 +119,13 @@ func New(cfg config.ProviderConfig) (Provider, error) {
 	default:
 		return nil, fmt.Errorf("不支持的 protocol %q", cfg.Protocol)
 	}
+}
+
+func requestSystemPrompt(request StreamRequest) string {
+	if request.SystemPrompt != "" {
+		return request.SystemPrompt
+	}
+	return prompt.SystemPrompt
 }
 
 func sendEvent(ctx context.Context, ch chan<- StreamEvent, event StreamEvent) bool {

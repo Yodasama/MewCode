@@ -36,7 +36,8 @@ func TestStructuredMessagesAreDeepCopied(t *testing.T) {
 			Name:      "read_file",
 			Arguments: json.RawMessage(`{"path":"go.mod"}`),
 		}},
-		ToolResults: []llm.ToolResult{{ToolCallID: "call-1", Output: "module mewcode"}},
+		ToolResults:   []llm.ToolResult{{ToolCallID: "call-1", Output: "module mewcode"}},
+		VerbatimUsers: []string{"原始用户消息"},
 	}
 	conversation.Append(message)
 
@@ -44,6 +45,7 @@ func TestStructuredMessagesAreDeepCopied(t *testing.T) {
 	first[0].Reasoning[0].Text = "changed"
 	first[0].ToolCalls[0].Arguments[0] = 'X'
 	first[0].ToolResults[0].Output = "changed"
+	first[0].VerbatimUsers[0] = "changed"
 
 	second := conversation.Messages()
 	if second[0].Reasoning[0].Text != "thinking" {
@@ -54,5 +56,14 @@ func TestStructuredMessagesAreDeepCopied(t *testing.T) {
 	}
 	if second[0].ToolResults[0].Output != "module mewcode" {
 		t.Fatal("ToolResults 未深拷贝")
+	}
+	if second[0].VerbatimUsers[0] != "原始用户消息" {
+		t.Fatal("VerbatimUsers 未深拷贝")
+	}
+
+	conversation.Replace([]llm.Message{{Role: llm.RoleUser, Content: "替换后"}})
+	replaced := conversation.Messages()
+	if len(replaced) != 1 || replaced[0].Content != "替换后" {
+		t.Fatalf("Replace 后历史 = %#v", replaced)
 	}
 }

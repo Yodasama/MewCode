@@ -27,6 +27,7 @@ const (
 	stateIdle
 	stateStreaming
 	stateConfirming
+	stateCompacting
 )
 
 // Model 是 MewCode 的 Bubble Tea 状态。
@@ -128,6 +129,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resize(msg.Width, msg.Height)
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
+			if m.state == stateCompacting {
+				if m.runCancel != nil {
+					m.runCancel()
+				}
+				return m, nil
+			}
 			if m.state == stateStreaming || m.state == stateConfirming {
 				if m.runCancel != nil {
 					m.runCancel()
@@ -155,6 +162,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateStreaming(msg)
 	case stateConfirming:
 		return m.updateConfirming(msg)
+	case stateCompacting:
+		return m.updateCompacting(msg)
 	default:
 		return m, nil
 	}

@@ -8,7 +8,6 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 
 	"mewcode/internal/config"
-	"mewcode/internal/prompt"
 )
 
 const (
@@ -29,8 +28,9 @@ func newAnthropicProvider(cfg config.ProviderConfig) *anthropicProvider {
 	return &anthropicProvider{cfg: cfg, client: anthropic.NewClient(opts...)}
 }
 
-func (p *anthropicProvider) Name() string  { return p.cfg.Name }
-func (p *anthropicProvider) Model() string { return p.cfg.Model }
+func (p *anthropicProvider) Name() string         { return p.cfg.Name }
+func (p *anthropicProvider) Model() string        { return p.cfg.Model }
+func (p *anthropicProvider) ContextWindow() int64 { return p.cfg.ContextWindow }
 
 func (p *anthropicProvider) Stream(ctx context.Context, request StreamRequest) <-chan StreamEvent {
 	events := make(chan StreamEvent)
@@ -41,7 +41,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, request StreamRequest) <
 			Model:     anthropic.Model(p.cfg.Model),
 			MaxTokens: anthropicMaxTokens,
 			System: []anthropic.TextBlockParam{{
-				Text:         prompt.SystemPrompt,
+				Text:         requestSystemPrompt(request),
 				CacheControl: anthropic.NewCacheControlEphemeralParam(),
 			}},
 		}

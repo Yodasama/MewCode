@@ -23,12 +23,16 @@ var (
 
 func (m Model) conversationView() string {
 	var sections []string
-	if m.state == stateStreaming || m.state == stateConfirming {
+	if m.state == stateStreaming || m.state == stateConfirming || m.state == stateCompacting {
 		reply := m.curReply
 		if reply != "" {
 			sections = append(sections, "● "+reply)
 		}
-		if m.state == stateConfirming && m.approval != nil {
+		if m.state == stateCompacting {
+			sections = append(sections, fmt.Sprintf(
+				"%s Compacting… (%s)", m.spinner.View(), formatDuration(m.elapsed),
+			))
+		} else if m.state == stateConfirming && m.approval != nil {
 			sections = append(sections, approvalBlock(m.approval, m.width))
 		} else if m.state == stateConfirming && m.plan != nil {
 			sections = append(sections, planApprovalBlock(m.width))
@@ -120,6 +124,22 @@ func cacheUsageBlock(usage llm.Usage, width int) string {
 		usage.CacheReadInputTokens,
 		usage.CacheCreationInputTokens,
 	)
+	return statusStyle.Width(max(width-2, 18)).Render(message)
+}
+
+func compactionBlock(result agent.CompactionResult, width int) string {
+	message := fmt.Sprintf(
+		"● Context compacted: %d → %d messages",
+		result.Before,
+		result.After,
+	)
+	if result.Spilled.Files > 0 {
+		message += fmt.Sprintf(
+			" · stored %d tool results (%d bytes)",
+			result.Spilled.Files,
+			result.Spilled.Bytes,
+		)
+	}
 	return statusStyle.Width(max(width-2, 18)).Render(message)
 }
 

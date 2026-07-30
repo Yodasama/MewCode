@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"mewcode/internal/compact"
 	"mewcode/internal/llm"
 	"mewcode/internal/permission"
 	"mewcode/internal/prompt"
@@ -54,6 +55,7 @@ const (
 	EventApprovalRequired EventType = "approval_required"
 	EventPlanReady        EventType = "plan_ready"
 	EventCacheUsage       EventType = "cache_usage"
+	EventCompaction       EventType = "compaction"
 	EventFinalReply       EventType = "final_reply"
 	EventCancelled        EventType = "cancelled"
 	EventError            EventType = "error"
@@ -90,9 +92,11 @@ type RunOptions struct {
 }
 
 type TurnResult struct {
-	Reply string
-	Trace []llm.Message
-	Usage llm.Usage
+	Reply          string
+	History        []llm.Message
+	HistoryChanged bool
+	Trace          []llm.Message
+	Usage          llm.Usage
 }
 
 type Event struct {
@@ -116,6 +120,7 @@ type Agent struct {
 	registry    *tool.Registry
 	executor    *tool.Executor
 	permissions *permission.Manager
+	compactor   *compact.Manager
 }
 
 func New(
@@ -137,8 +142,21 @@ func New(
 	if len(managers) == 1 {
 		manager = managers[0]
 	}
+	contextWindow := int64(0)
+	if configured, ok := provider.(llm.ContextWindowProvider); ok {
+		contextWindow = configured.ContextWindow()
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("获取 compaction 工作区失败: %w", err)
+	}
+	compactor, err := compact.NewManager(provider, cwd, contextWindow)
+	if err != nil {
+		return nil, err
+	}
 	return &Agent{
-		provider: provider, registry: registry, executor: executor, permissions: manager,
+		provider: provider, registry: registry, executor: executor,
+		permissions: manager, compactor: compactor,
 	}, nil
 }
 
@@ -175,7 +193,9 @@ func (a *Agent) run(
 	options RunOptions,
 	events chan Event,
 ) {
-	trace := []llm.Message{{Role: "user", Content: userInput}}
+	trace := []llm.Message{{Role: llm.RoleUser, Content: userInput}}
+	workingHistory := append([]llm.Message(nil), history...)
+	historyChanged := false
 	var totalUsage llm.Usage
 	if options.Mode != ModeAct && options.Mode != ModePlanOnly {
 		a.sendTerminal(events, Event{
@@ -189,7 +209,10 @@ func (a *Agent) run(
 	if !send(ctx, events, Event{
 		Kind: EventUserMessage, State: StateReady, Mode: options.Mode, Text: userInput,
 	}) {
-		a.cancel(events, options.Mode, 0, trace, totalUsage, ctx.Err())
+		a.cancel(
+			events, options.Mode, 0, workingHistory, historyChanged,
+			trace, totalUsage, ctx.Err(),
+		)
 		return
 	}
 
@@ -207,11 +230,14 @@ func (a *Agent) run(
 
 	for iteration := 1; iteration <= MaxProviderCalls; iteration++ {
 		if err := ctx.Err(); err != nil {
-			a.cancel(events, options.Mode, iteration, trace, totalUsage, err)
+			a.cancel(
+				events, options.Mode, iteration, workingHistory, historyChanged,
+				trace, totalUsage, err,
+			)
 			return
 		}
 
-		requestMessages := make([]llm.Message, 0, 3+len(history)+len(trace))
+		requestMessages := make([]llm.Message, 0, 3+len(workingHistory)+len(trace))
 		requestMessages = append(requestMessages, environment)
 		if iteration == 1 {
 			requestMessages = append(requestMessages, instructionMessage(
@@ -233,20 +259,55 @@ func (a *Agent) run(
 			))
 			pendingTools = nil
 		}
-		requestMessages = append(requestMessages, history...)
+		definitions := a.definitions(active)
+		dynamicCount := len(requestMessages)
+		var prepareErr error
+		workingHistory, trace, historyChanged, totalUsage, prepareErr = a.prepareContext(
+			ctx,
+			workingHistory,
+			trace,
+			historyChanged,
+			totalUsage,
+			requestMessages[:dynamicCount],
+			definitions,
+			options,
+			iteration,
+			events,
+		)
+		if prepareErr != nil {
+			if ctx.Err() != nil {
+				a.cancel(
+					events, options.Mode, iteration, workingHistory, historyChanged,
+					trace, totalUsage, ctx.Err(),
+				)
+			} else {
+				a.fail(
+					events, options.Mode, iteration, workingHistory, historyChanged,
+					trace, totalUsage, prepareErr,
+				)
+			}
+			return
+		}
+		requestMessages = append(requestMessages, workingHistory...)
 		requestMessages = append(requestMessages, trace...)
 		request := llm.StreamRequest{
 			Messages: requestMessages,
-			Tools:    a.definitions(active),
+			Tools:    definitions,
 		}
 
 		var completion *llm.Completion
 		for streamEvent := range a.provider.Stream(ctx, request) {
 			if streamEvent.Err != nil {
 				if err := ctx.Err(); err != nil {
-					a.cancel(events, options.Mode, iteration, trace, totalUsage, err)
+					a.cancel(
+						events, options.Mode, iteration, workingHistory, historyChanged,
+						trace, totalUsage, err,
+					)
 				} else {
-					a.fail(events, options.Mode, iteration, trace, totalUsage, streamEvent.Err)
+					a.fail(
+						events, options.Mode, iteration, workingHistory, historyChanged,
+						trace, totalUsage, streamEvent.Err,
+					)
 				}
 				return
 			}
@@ -254,14 +315,20 @@ func (a *Agent) run(
 				Kind: EventThinkingDelta, State: StateCallingModel, Mode: options.Mode,
 				Iteration: iteration, Text: streamEvent.ThinkingDelta,
 			}) {
-				a.cancel(events, options.Mode, iteration, trace, totalUsage, ctx.Err())
+				a.cancel(
+					events, options.Mode, iteration, workingHistory, historyChanged,
+					trace, totalUsage, ctx.Err(),
+				)
 				return
 			}
 			if streamEvent.TextDelta != "" && !send(ctx, events, Event{
 				Kind: EventModelTextDelta, State: StateCallingModel, Mode: options.Mode,
 				Iteration: iteration, Text: streamEvent.TextDelta,
 			}) {
-				a.cancel(events, options.Mode, iteration, trace, totalUsage, ctx.Err())
+				a.cancel(
+					events, options.Mode, iteration, workingHistory, historyChanged,
+					trace, totalUsage, ctx.Err(),
+				)
 				return
 			}
 			if streamEvent.Done != nil {
@@ -270,12 +337,16 @@ func (a *Agent) run(
 		}
 
 		if err := ctx.Err(); err != nil {
-			a.cancel(events, options.Mode, iteration, trace, totalUsage, err)
+			a.cancel(
+				events, options.Mode, iteration, workingHistory, historyChanged,
+				trace, totalUsage, err,
+			)
 			return
 		}
 		if completion == nil {
 			a.fail(
-				events, options.Mode, iteration, trace, totalUsage,
+				events, options.Mode, iteration, workingHistory, historyChanged,
+				trace, totalUsage,
 				fmt.Errorf("模型流结束但没有完成消息"),
 			)
 			return
@@ -287,7 +358,10 @@ func (a *Agent) run(
 				Kind: EventCacheUsage, State: StateDeciding, Mode: options.Mode,
 				Iteration: iteration, Usage: &usageCopy,
 			}) {
-				a.cancel(events, options.Mode, iteration, trace, totalUsage, ctx.Err())
+				a.cancel(
+					events, options.Mode, iteration, workingHistory, historyChanged,
+					trace, totalUsage, ctx.Err(),
+				)
 				return
 			}
 		}
@@ -304,25 +378,33 @@ func (a *Agent) run(
 					Kind: EventPlanReady, State: StateWaitingPlanApproval, Mode: options.Mode,
 					Iteration: iteration, Text: completion.Message.Content, Plan: approval,
 				}) {
-					a.cancel(events, options.Mode, iteration, trace, totalUsage, ctx.Err())
+					a.cancel(
+						events, options.Mode, iteration, workingHistory, historyChanged,
+						trace, totalUsage, ctx.Err(),
+					)
 					return
 				}
 				select {
 				case approved := <-approval.Reply:
 					if !approved {
 						a.cancel(
-							events, options.Mode, iteration, trace, totalUsage,
+							events, options.Mode, iteration, workingHistory, historyChanged,
+							trace, totalUsage,
 							fmt.Errorf("用户拒绝执行计划"),
 						)
 						return
 					}
 				case <-ctx.Done():
-					a.cancel(events, options.Mode, iteration, trace, totalUsage, ctx.Err())
+					a.cancel(
+						events, options.Mode, iteration, workingHistory, historyChanged,
+						trace, totalUsage, ctx.Err(),
+					)
 					return
 				}
 				options.Mode = ModeAct
 				trace = append(trace, llm.Message{
-					Role: "user",
+					Role:      llm.RoleUser,
+					Synthetic: true,
 					Content: "计划已获批准。现在进入 act 模式，请按照上述计划完成原始任务，" +
 						"持续使用工具执行并验证，完成后给出最终结果。",
 				})
@@ -332,7 +414,9 @@ func (a *Agent) run(
 				Kind: EventFinalReply, State: StateCompleted, Mode: options.Mode,
 				Iteration: iteration, Text: completion.Message.Content,
 				Turn: &TurnResult{
-					Reply: completion.Message.Content, Trace: trace, Usage: totalUsage,
+					Reply:   completion.Message.Content,
+					History: workingHistory, HistoryChanged: historyChanged,
+					Trace: trace, Usage: totalUsage,
 				},
 			})
 			return
@@ -342,9 +426,13 @@ func (a *Agent) run(
 			results := errorResults(calls, "模型同时返回终止原因和工具调用")
 			trace = append(trace, llm.Message{Role: "tool", ToolResults: results})
 			a.emitToolResults(ctx, events, options.Mode, iteration, 0, calls, results)
-			a.fail(events, options.Mode, iteration, trace, totalUsage, fmt.Errorf(
-				"模型响应协议冲突: stop_reason=%q 且包含工具调用", completion.StopReason,
-			))
+			a.fail(
+				events, options.Mode, iteration, workingHistory, historyChanged,
+				trace, totalUsage, fmt.Errorf(
+					"模型响应协议冲突: stop_reason=%q 且包含工具调用",
+					completion.StopReason,
+				),
+			)
 			return
 		}
 
@@ -367,7 +455,10 @@ func (a *Agent) run(
 					results[index] = cancelledResult(calls[index])
 				}
 				trace = append(trace, llm.Message{Role: "tool", ToolResults: results})
-				a.cancel(events, options.Mode, iteration, trace, totalUsage, ctx.Err())
+				a.cancel(
+					events, options.Mode, iteration, workingHistory, historyChanged,
+					trace, totalUsage, ctx.Err(),
+				)
 				return
 			}
 		}
@@ -385,17 +476,19 @@ func (a *Agent) run(
 				calls[executable:], results[executable:],
 			)
 			trace = append(trace, llm.Message{Role: "tool", ToolResults: results})
-			a.fail(events, options.Mode, iteration, trace, totalUsage, fmt.Errorf(
-				"单轮工具调用超过上限 %d", MaxToolCalls,
-			))
+			a.fail(
+				events, options.Mode, iteration, workingHistory, historyChanged,
+				trace, totalUsage, fmt.Errorf("单轮工具调用超过上限 %d", MaxToolCalls),
+			)
 			return
 		}
 		trace = append(trace, llm.Message{Role: "tool", ToolResults: results})
 	}
 
-	a.fail(events, options.Mode, MaxProviderCalls, trace, totalUsage, fmt.Errorf(
-		"单轮模型调用超过上限 %d", MaxProviderCalls,
-	))
+	a.fail(
+		events, options.Mode, MaxProviderCalls, workingHistory, historyChanged,
+		trace, totalUsage, fmt.Errorf("单轮模型调用超过上限 %d", MaxProviderCalls),
+	)
 }
 
 func terminalStopReason(reason string) bool {
@@ -441,13 +534,18 @@ func (a *Agent) fail(
 	events chan<- Event,
 	mode RunMode,
 	iteration int,
+	history []llm.Message,
+	historyChanged bool,
 	trace []llm.Message,
 	usage llm.Usage,
 	err error,
 ) {
 	a.sendTerminal(events, Event{
 		Kind: EventError, State: StateFailed, Mode: mode, Iteration: iteration,
-		Err: err, Turn: &TurnResult{Trace: trace, Usage: usage},
+		Err: err, Turn: &TurnResult{
+			History: history, HistoryChanged: historyChanged,
+			Trace: trace, Usage: usage,
+		},
 	})
 }
 
@@ -455,6 +553,8 @@ func (a *Agent) cancel(
 	events chan Event,
 	mode RunMode,
 	iteration int,
+	history []llm.Message,
+	historyChanged bool,
 	trace []llm.Message,
 	usage llm.Usage,
 	err error,
@@ -464,7 +564,10 @@ func (a *Agent) cancel(
 	}
 	event := Event{
 		Kind: EventCancelled, State: StateCancelled, Mode: mode, Iteration: iteration,
-		Err: err, Turn: &TurnResult{Trace: trace, Usage: usage},
+		Err: err, Turn: &TurnResult{
+			History: history, HistoryChanged: historyChanged,
+			Trace: trace, Usage: usage,
+		},
 	}
 	select {
 	case <-events:

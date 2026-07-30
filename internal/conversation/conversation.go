@@ -21,6 +21,15 @@ func (c *Conversation) Append(messages ...llm.Message) {
 	}
 }
 
+// Replace 原子替换当前内存历史，并保留深拷贝边界。
+func (c *Conversation) Replace(messages []llm.Message) {
+	replacement := make([]llm.Message, len(messages))
+	for index, message := range messages {
+		replacement[index] = cloneMessage(message)
+	}
+	c.messages = replacement
+}
+
 // Messages 返回历史副本。
 func (c *Conversation) Messages() []llm.Message {
 	messages := make([]llm.Message, len(c.messages))
@@ -34,6 +43,7 @@ func cloneMessage(message llm.Message) llm.Message {
 	cloned := message
 	cloned.Reasoning = append([]llm.ReasoningBlock(nil), message.Reasoning...)
 	cloned.ToolResults = append([]llm.ToolResult(nil), message.ToolResults...)
+	cloned.VerbatimUsers = append([]string(nil), message.VerbatimUsers...)
 	cloned.ToolCalls = make([]llm.ToolCall, len(message.ToolCalls))
 	for index, call := range message.ToolCalls {
 		cloned.ToolCalls[index] = call
