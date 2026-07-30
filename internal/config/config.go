@@ -4,8 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -14,14 +18,16 @@ import (
 
 // Config 是 MewCode 的顶层配置。
 type Config struct {
-	Providers   []ProviderConfig  `yaml:"providers,omitempty"`
-	Permissions permission.Config `yaml:"permissions,omitempty"`
+	Providers   []ProviderConfig           `yaml:"providers,omitempty"`
+	Permissions permission.Config          `yaml:"permissions,omitempty"`
+	MCPServers  map[string]MCPServerConfig `yaml:"mcp_servers,omitempty"`
 }
 
 type LayeredConfig struct {
 	Providers          []ProviderConfig
 	GlobalPermissions  permission.Config
 	ProjectPermissions permission.Config
+	MCPServers         []MCPServerConfig
 }
 
 // ProviderConfig 描述一个 LLM 供应商配置。
@@ -32,6 +38,34 @@ type ProviderConfig struct {
 	BaseURL  string `yaml:"base_url"`
 	APIKey   string `yaml:"api_key"`
 	Thinking bool   `yaml:"thinking"`
+}
+
+// Duration 支持在 YAML 中使用 30s、2m 等 Go duration 格式。
+type Duration time.Duration
+
+func (d *Duration) UnmarshalText(value []byte) error {
+	parsed, err := time.ParseDuration(string(value))
+	if err != nil {
+		return fmt.Errorf("不是合法的 duration: %w", err)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+func (d Duration) Value() time.Duration {
+	return time.Duration(d)
+}
+
+// MCPServerConfig 描述一个标准 MCP server 连接。
+type MCPServerConfig struct {
+	Name      string            `yaml:"-"`
+	Transport string            `yaml:"transport"`
+	Command   string            `yaml:"command,omitempty"`
+	Args      []string          `yaml:"args,omitempty"`
+	Env       map[string]string `yaml:"env,omitempty"`
+	URL       string            `yaml:"url,omitempty"`
+	Headers   map[string]string `yaml:"headers,omitempty"`
+	Timeout   *Duration         `yaml:"timeout,omitempty"`
 }
 
 // Load 从 YAML 文件加载并校验配置。
@@ -55,6 +89,9 @@ func Load(path string) (*Config, error) {
 
 func validate(cfg *Config) error {
 	if err := permission.ValidateConfig(cfg.Permissions); err != nil {
+		return err
+	}
+	if err := validateMCPServers(cfg.MCPServers); err != nil {
 		return err
 	}
 	return validateProviders(cfg.Providers)
@@ -107,6 +144,7 @@ func LoadLayered(projectPath, globalPath string) (*LayeredConfig, error) {
 		Providers:          providers,
 		GlobalPermissions:  global.Permissions,
 		ProjectPermissions: project.Permissions,
+		MCPServers:         mergeMCPServers(global.MCPServers, project.MCPServers),
 	}, nil
 }
 
@@ -130,5 +168,86 @@ func loadOptional(path string) (Config, bool, error) {
 	if err := permission.ValidateConfig(cfg.Permissions); err != nil {
 		return Config{}, false, fmt.Errorf("配置 %q: %w", path, err)
 	}
+	if err := validateMCPServers(cfg.MCPServers); err != nil {
+		return Config{}, false, fmt.Errorf("配置 %q: %w", path, err)
+	}
 	return cfg, true, nil
+}
+
+var mcpServerNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+var environmentNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var headerNamePattern = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+func validateMCPServers(servers map[string]MCPServerConfig) error {
+	names := make([]string, 0, len(servers))
+	for name := range servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		server := servers[name]
+		prefix := fmt.Sprintf("mcp_servers[%q]", name)
+		if !mcpServerNamePattern.MatchString(name) {
+			return fmt.Errorf("%s 名称只能包含字母、数字、_ 或 -", prefix)
+		}
+		if server.Timeout != nil && server.Timeout.Value() <= 0 {
+			return fmt.Errorf("%s.timeout 必须大于零", prefix)
+		}
+		for key := range server.Env {
+			if !environmentNamePattern.MatchString(key) {
+				return fmt.Errorf("%s.env 包含非法变量名 %q", prefix, key)
+			}
+		}
+		for key := range server.Headers {
+			if !headerNamePattern.MatchString(key) {
+				return fmt.Errorf("%s.headers 包含非法 header 名 %q", prefix, key)
+			}
+		}
+		switch server.Transport {
+		case "stdio":
+			if strings.TrimSpace(server.Command) == "" {
+				return fmt.Errorf("%s.command 不能为空", prefix)
+			}
+			if server.URL != "" || len(server.Headers) > 0 {
+				return fmt.Errorf("%s 的 stdio transport 不支持 url 或 headers", prefix)
+			}
+		case "streamable_http":
+			parsed, err := url.ParseRequestURI(server.URL)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+				parsed.Host == "" || parsed.User != nil {
+				return fmt.Errorf("%s.url 必须是合法的 http/https URL", prefix)
+			}
+			if server.Command != "" || len(server.Args) > 0 || len(server.Env) > 0 {
+				return fmt.Errorf("%s 的 streamable_http transport 不支持 command、args 或 env", prefix)
+			}
+		default:
+			return fmt.Errorf("%s.transport 必须是 stdio 或 streamable_http", prefix)
+		}
+	}
+	return nil
+}
+
+func mergeMCPServers(
+	global map[string]MCPServerConfig,
+	project map[string]MCPServerConfig,
+) []MCPServerConfig {
+	merged := make(map[string]MCPServerConfig, len(global)+len(project))
+	for name, server := range global {
+		server.Name = name
+		merged[name] = server
+	}
+	for name, server := range project {
+		server.Name = name
+		merged[name] = server
+	}
+	names := make([]string, 0, len(merged))
+	for name := range merged {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	servers := make([]MCPServerConfig, 0, len(names))
+	for _, name := range names {
+		servers = append(servers, merged[name])
+	}
+	return servers
 }

@@ -189,3 +189,136 @@ func TestLoadLayeredAllowsPermissionsOnlyProject(t *testing.T) {
 		t.Fatalf("分层配置错误: %#v", cfg)
 	}
 }
+
+func TestLoadMCPServersAndValidateTransportFields(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		server  string
+		wantErr string
+	}{
+		{
+			name: "stdio",
+			server: `transport: stdio
+    command: node
+    args: ["server.js"]
+    env:
+      TOKEN: "${TOKEN}"
+    timeout: 12s`,
+		},
+		{
+			name: "streamable HTTP",
+			server: `transport: streamable_http
+    url: https://example.test/mcp
+    headers:
+      Authorization: "Bearer ${TOKEN}"
+    timeout: 45s`,
+		},
+		{
+			name: "未知 transport",
+			server: `transport: websocket
+    url: https://example.test/mcp`,
+			wantErr: "transport 必须是",
+		},
+		{
+			name: "stdio 混入 URL",
+			server: `transport: stdio
+    command: node
+    url: https://example.test/mcp`,
+			wantErr: "不支持 url",
+		},
+		{
+			name: "HTTP 混入 command",
+			server: `transport: streamable_http
+    url: https://example.test/mcp
+    command: node`,
+			wantErr: "不支持 command",
+		},
+		{
+			name: "非法 timeout",
+			server: `transport: stdio
+    command: node
+    timeout: 0s`,
+			wantErr: "timeout 必须大于零",
+		},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			content := `providers:
+  - name: test
+    protocol: openai
+    model: test
+    api_key: placeholder
+mcp_servers:
+  example:
+    ` + tt.server + "\n"
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Load() error = %v，期望包含 %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.MCPServers["example"].Timeout == nil {
+				t.Fatal("timeout 未解析")
+			}
+		})
+	}
+}
+
+func TestLoadLayeredMergesMCPServersByName(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	globalPath := filepath.Join(root, "global.yaml")
+	projectPath := filepath.Join(root, "project.yaml")
+	if err := os.WriteFile(globalPath, []byte(`providers:
+  - name: global
+    protocol: openai
+    model: model
+    api_key: placeholder
+mcp_servers:
+  shared:
+    transport: stdio
+    command: global-command
+  global-only:
+    transport: streamable_http
+    url: https://global.example/mcp
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectPath, []byte(`mcp_servers:
+  shared:
+    transport: stdio
+    command: project-command
+  project-only:
+    transport: stdio
+    command: project-only-command
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadLayered(projectPath, globalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.MCPServers) != 3 {
+		t.Fatalf("MCP servers = %#v", cfg.MCPServers)
+	}
+	byName := make(map[string]MCPServerConfig)
+	for _, server := range cfg.MCPServers {
+		byName[server.Name] = server
+	}
+	if byName["shared"].Command != "project-command" ||
+		byName["global-only"].URL != "https://global.example/mcp" ||
+		byName["project-only"].Command != "project-only-command" {
+		t.Fatalf("MCP merge = %#v", byName)
+	}
+}

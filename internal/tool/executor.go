@@ -41,6 +41,13 @@ func (e *Executor) Execute(
 	}
 
 	timeout := e.defaultTimeout
+	t, err := e.registry.Get(name)
+	if err != nil {
+		return Result{}, err
+	}
+	if configured, ok := t.(TimeoutTool); ok && configured.Timeout() > 0 {
+		timeout = configured.Timeout()
+	}
 	if options.Timeout != nil {
 		if *options.Timeout <= 0 {
 			return Result{}, newToolError(name, ErrInvalidInput, "超时时间必须大于零", nil)
@@ -48,10 +55,6 @@ func (e *Executor) Execute(
 		timeout = *options.Timeout
 	}
 
-	t, err := e.registry.Get(name)
-	if err != nil {
-		return Result{}, err
-	}
 	if e.guard != nil {
 		if err := e.guard.Check(ctx, name, input); err != nil {
 			return Result{}, newToolError(name, ErrPathDenied, "安全策略拒绝执行", err)

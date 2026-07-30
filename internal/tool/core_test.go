@@ -18,6 +18,13 @@ type fakeTool struct {
 	execute func(context.Context, json.RawMessage) (Result, error)
 }
 
+type timeoutFakeTool struct {
+	*fakeTool
+	timeout time.Duration
+}
+
+func (t *timeoutFakeTool) Timeout() time.Duration { return t.timeout }
+
 func (t *fakeTool) Name() string                 { return t.name }
 func (t *fakeTool) Description() string          { return "test" }
 func (t *fakeTool) InputSchema() json.RawMessage { return schema(`{"type":"object"}`) }
@@ -129,6 +136,23 @@ func TestExecutor(t *testing.T) {
 		if result.Output != "partial" {
 			t.Fatalf("部分结果丢失：%q", result.Output)
 		}
+	})
+
+	t.Run("tool default timeout", func(t *testing.T) {
+		executor := executorWithTool(t, &timeoutFakeTool{
+			fakeTool: &fakeTool{
+				name: "configured-wait",
+				execute: func(ctx context.Context, _ json.RawMessage) (Result, error) {
+					<-ctx.Done()
+					return Result{}, ctx.Err()
+				},
+			},
+			timeout: 15 * time.Millisecond,
+		})
+		_, err := executor.Execute(
+			context.Background(), "configured-wait", nil, ExecuteOptions{},
+		)
+		assertErrorKind(t, err, ErrTimeout)
 	})
 
 	t.Run("parent cancellation", func(t *testing.T) {

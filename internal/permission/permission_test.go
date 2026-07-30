@@ -51,6 +51,36 @@ func TestRulePriorityAndModes(t *testing.T) {
 	}
 }
 
+func TestMCPToolRuleIsValidAndCanBeRemembered(t *testing.T) {
+	root := t.TempDir()
+	workspace, err := tool.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(
+		workspace, t.TempDir(), Config{}, Config{Mode: ModeDefault},
+		"", filepath.Join(root, ".mewcode", "config.yaml"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := CallTarget{
+		Tool:    "mcp__weather__forecast",
+		Summary: `{"city":"Shenzhen"}`,
+	}
+	decision, _ := manager.Evaluate(target.Tool, []byte(`{"city":"Shenzhen"}`))
+	if decision.Action != ActionAsk {
+		t.Fatalf("初始 decision = %#v", decision)
+	}
+	if err := manager.Apply(ApprovalSession, target); err != nil {
+		t.Fatal(err)
+	}
+	decision, _ = manager.Evaluate(target.Tool, []byte(`{"city":"Shenzhen"}`))
+	if decision.Action != ActionAllow || decision.Scope != ScopeSession {
+		t.Fatalf("session decision = %#v", decision)
+	}
+}
+
 func TestPermissiveDoesNotOverrideExplicitAskOrDeny(t *testing.T) {
 	t.Parallel()
 	workspace, root := testWorkspace(t)
