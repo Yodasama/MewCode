@@ -10,11 +10,16 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"mewcode/internal/agent"
+	"mewcode/internal/llm"
 	"mewcode/internal/permission"
 )
 
 type agentEventMsg agent.Event
 type agentClosedMsg struct{}
+type compactionDoneMsg struct {
+	result agent.CompactionResult
+	err    error
+}
 
 func waitForEvent(ch <-chan agent.Event) tea.Cmd {
 	return func() tea.Msg {
@@ -23,6 +28,17 @@ func waitForEvent(ch <-chan agent.Event) tea.Cmd {
 			return agentClosedMsg{}
 		}
 		return agentEventMsg(event)
+	}
+}
+
+func waitForCompaction(
+	ctx context.Context,
+	runner *agent.Agent,
+	history []llm.Message,
+) tea.Cmd {
+	return func() tea.Msg {
+		result, err := runner.Compact(ctx, history)
+		return compactionDoneMsg{result: result, err: err}
 	}
 }
 
@@ -44,6 +60,22 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if text == "/exit" {
 		m.cancel()
 		return m, tea.Quit
+	}
+	if text == "/compact" {
+		if m.agent == nil {
+			return m, tea.Println(errorBlock(fmt.Errorf("agent 尚未初始化"), m.width))
+		}
+		runCtx, runCancel := context.WithCancel(m.ctx)
+		m.runCancel = runCancel
+		m.turnStart = time.Now()
+		m.elapsed = 0
+		m.textarea.Reset()
+		m.textarea.Blur()
+		m.state = stateCompacting
+		return m, tea.Batch(
+			waitForCompaction(runCtx, m.agent, m.conv.Messages()),
+			m.spinner.Tick,
+		)
 	}
 	if strings.HasPrefix(text, "/permissions") {
 		fields := strings.Fields(text)
@@ -104,7 +136,7 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch event.Kind {
 		case agent.EventError:
 			if event.Turn != nil {
-				m.conv.Append(event.Turn.Trace...)
+				m.applyTurn(event.Turn)
 			}
 			m.finishTurn()
 			return m, tea.Batch(
@@ -113,7 +145,7 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 			)
 		case agent.EventCancelled:
 			if event.Turn != nil {
-				m.conv.Append(event.Turn.Trace...)
+				m.applyTurn(event.Turn)
 			}
 			m.finishTurn()
 			return m, tea.Batch(
@@ -123,7 +155,7 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case agent.EventFinalReply:
 			m.elapsed = time.Since(m.turnStart)
 			if event.Turn != nil {
-				m.conv.Append(event.Turn.Trace...)
+				m.applyTurn(event.Turn)
 			}
 			reply := event.Text
 			if event.Turn != nil {
@@ -166,6 +198,11 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 				tea.Println(cacheUsageBlock(*event.Usage, m.width)),
 				waitForEvent(m.events),
 			)
+		case agent.EventCompaction:
+			return m, tea.Batch(
+				tea.Println(intermediateBlock(event.Text, m.width)),
+				waitForEvent(m.events),
+			)
 		case agent.EventToolCallStarted, agent.EventToolResult:
 			commands := make([]tea.Cmd, 0, 3)
 			if m.curReply != "" {
@@ -185,6 +222,31 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.finishTurn()
 		return m, tea.Batch(
 			tea.Println(errorBlock(fmt.Errorf("agent 事件流意外结束"), m.width)),
+			m.textarea.Focus(),
+		)
+	case spinner.TickMsg:
+		m.elapsed = time.Since(m.turnStart)
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m Model) updateCompacting(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case compactionDoneMsg:
+		if msg.err != nil {
+			m.finishTurn()
+			return m, tea.Batch(
+				tea.Println(errorBlock(msg.err, m.width)),
+				m.textarea.Focus(),
+			)
+		}
+		m.conv.Replace(msg.result.Messages)
+		m.finishTurn()
+		return m, tea.Batch(
+			tea.Println(compactionBlock(msg.result, m.width)),
 			m.textarea.Focus(),
 		)
 	case spinner.TickMsg:
@@ -246,4 +308,11 @@ func (m *Model) finishTurn() {
 		m.runCancel()
 		m.runCancel = nil
 	}
+}
+
+func (m *Model) applyTurn(turn *agent.TurnResult) {
+	if turn.HistoryChanged {
+		m.conv.Replace(turn.History)
+	}
+	m.conv.Append(turn.Trace...)
 }

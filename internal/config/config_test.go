@@ -322,3 +322,37 @@ mcp_servers:
 		t.Fatalf("MCP merge = %#v", byName)
 	}
 }
+
+func TestProviderContextWindow(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`providers:
+  - name: test
+    protocol: openai
+    model: model
+    api_key: placeholder
+    context_window: 128000
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Providers[0].ContextWindow != 128000 {
+		t.Fatalf("context_window = %d", cfg.Providers[0].ContextWindow)
+	}
+
+	if err := os.WriteFile(path, []byte(`providers:
+  - name: test
+    protocol: openai
+    model: model
+    api_key: placeholder
+    context_window: -1
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "context_window") {
+		t.Fatalf("负 context_window error = %v", err)
+	}
+}

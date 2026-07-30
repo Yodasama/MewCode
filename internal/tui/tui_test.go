@@ -105,6 +105,92 @@ func TestSuccessfulTurnEntersHistory(t *testing.T) {
 	}
 }
 
+func TestManualCompactReplacesConversation(t *testing.T) {
+	m := testModel()
+	fake := &fakeProvider{
+		response: []llm.StreamEvent{{Done: &llm.Completion{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: tuiSummaryResponse(),
+			},
+		}}},
+		requests: make(chan llm.StreamRequest, 1),
+	}
+	m.provider = fake
+	m.agent, _ = agent.New(fake, m.registry, m.executor)
+	m.conv.AddUser("保持原样")
+	history := m.conv.Messages()
+	m.textarea.SetValue("/compact")
+
+	next, _ := m.submit()
+	compacting := next.(Model)
+	if compacting.state != stateCompacting {
+		t.Fatalf("/compact state = %v", compacting.state)
+	}
+	msg := waitForCompaction(context.Background(), compacting.agent, history)()
+	next, _ = compacting.updateCompacting(msg)
+	idle := next.(Model)
+	if idle.state != stateIdle {
+		t.Fatalf("压缩完成 state = %v", idle.state)
+	}
+	messages := idle.conv.Messages()
+	if len(messages) != 2 || !strings.Contains(messages[0].Content, "保持原样") {
+		t.Fatalf("压缩后历史 = %#v", messages)
+	}
+	request := <-fake.requests
+	if len(request.Tools) != 0 || request.SystemPrompt == "" {
+		t.Fatalf("手动摘要请求 = %#v", request)
+	}
+}
+
+func TestManualCompactEmptyHistoryReturnsToIdle(t *testing.T) {
+	m := testModel()
+	m.textarea.SetValue("/compact")
+	next, _ := m.submit()
+	compacting := next.(Model)
+	msg := waitForCompaction(context.Background(), compacting.agent, nil)()
+	next, _ = compacting.updateCompacting(msg)
+	idle := next.(Model)
+	if idle.state != stateIdle || len(idle.conv.Messages()) != 0 {
+		t.Fatalf("空历史压缩后 model = %#v", idle)
+	}
+}
+
+func TestCtrlCCancelsManualCompaction(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.state = stateCompacting
+	cancelled := false
+	m.runCancel = func() {
+		cancelled = true
+	}
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	got := next.(Model)
+	if !cancelled || got.state != stateCompacting {
+		t.Fatalf("Ctrl+C 后 cancelled=%t state=%v", cancelled, got.state)
+	}
+	next, _ = got.updateCompacting(compactionDoneMsg{err: context.Canceled})
+	if next.(Model).state != stateIdle {
+		t.Fatalf("取消完成后 state=%v", next.(Model).state)
+	}
+}
+
+func tuiSummaryResponse() string {
+	headings := []string{
+		"主要请求", "关键概念", "文件与代码", "错误与修复", "解决过程",
+		"用户原话", "待办", "当前工作", "下一步",
+	}
+	var builder strings.Builder
+	builder.WriteString("<analysis_draft>草稿</analysis_draft>\n<summary>\n")
+	for _, heading := range headings {
+		builder.WriteString("## ")
+		builder.WriteString(heading)
+		builder.WriteString("\n内容\n")
+	}
+	builder.WriteString("</summary>")
+	return builder.String()
+}
+
 func TestAltEnterAddsNewline(t *testing.T) {
 	t.Parallel()
 	m := testModel()
