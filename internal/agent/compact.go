@@ -11,11 +11,13 @@ import (
 )
 
 type CompactionResult struct {
-	Messages []llm.Message
-	Before   int
-	After    int
-	Spilled  compact.SpillStats
-	Usage    llm.Usage
+	Messages     []llm.Message
+	Before       int
+	After        int
+	BeforeTokens int64
+	AfterTokens  int64
+	Spilled      compact.SpillStats
+	Usage        llm.Usage
 }
 
 // Compact 手动压缩当前已完成的对话历史。
@@ -28,8 +30,18 @@ func (a *Agent) Compact(ctx context.Context, history []llm.Message) (CompactionR
 		Messages: result.Messages,
 		Before:   result.Before,
 		After:    result.After,
-		Spilled:  result.Spilled,
-		Usage:    result.Usage,
+		BeforeTokens: compact.EstimateTokens(
+			prompt.SystemPrompt,
+			history,
+			nil,
+		),
+		AfterTokens: compact.EstimateTokens(
+			prompt.SystemPrompt,
+			result.Messages,
+			nil,
+		),
+		Spilled: result.Spilled,
+		Usage:   result.Usage,
 	}, nil
 }
 
@@ -123,6 +135,19 @@ func (a *Agent) prepareContext(
 	history = result.Messages
 	historyChanged = true
 	totalUsage = totalUsage.Add(result.Usage)
+	compactedMessages := make(
+		[]llm.Message,
+		0,
+		len(dynamic)+len(history)+len(trace),
+	)
+	compactedMessages = append(compactedMessages, dynamic...)
+	compactedMessages = append(compactedMessages, history...)
+	compactedMessages = append(compactedMessages, trace...)
+	afterEstimatedTokens := compact.EstimateTokens(
+		prompt.SystemPrompt,
+		compactedMessages,
+		definitions,
+	)
 	if !send(ctx, events, Event{
 		Kind: EventCompaction, State: StateDeciding, Mode: options.Mode,
 		Iteration: iteration,
@@ -131,6 +156,10 @@ func (a *Agent) prepareContext(
 			result.Before,
 			result.After,
 		),
+		Compaction: &CompactionStats{
+			BeforeTokens: estimatedTokens,
+			AfterTokens:  afterEstimatedTokens,
+		},
 	}) {
 		return history, trace, historyChanged, totalUsage, ctx.Err()
 	}

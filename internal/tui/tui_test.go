@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"mewcode/internal/agent"
 	"mewcode/internal/config"
@@ -440,6 +442,28 @@ func TestCacheUsageBlockOnlyUsesReportedValues(t *testing.T) {
 	}
 }
 
+func TestCompactionStatsBlockIsSingleMutedLine(t *testing.T) {
+	t.Parallel()
+	got := compactionStatsBlock(agent.CompactionStats{
+		BeforeTokens: 4744,
+		AfterTokens:  539,
+	}, true)
+	for _, want := range []string{
+		"◊ Compacted:",
+		"4,744",
+		"539",
+		"estimated tokens",
+		"\x1b[38;",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("压缩提示缺少 %q: %q", want, got)
+		}
+	}
+	if strings.Contains(got, "\n") {
+		t.Fatalf("压缩提示不是单行: %q", got)
+	}
+}
+
 func TestProviderListDoesNotExposeAPIKey(t *testing.T) {
 	t.Parallel()
 	registry, executor := testRuntime()
@@ -447,6 +471,8 @@ func TestProviderListDoesNotExposeAPIKey(t *testing.T) {
 		{Name: "one", Protocol: "openai", Model: "model-one", APIKey: "secret-one"},
 		{Name: "two", Protocol: "anthropic", Model: "model-two", APIKey: "secret-two"},
 	}, "banner", registry, executor)
+	next, _ := m.Update(screenReadyMsg{})
+	m = next.(Model)
 	view := m.View().Content
 	if strings.Contains(view, "secret-one") || strings.Contains(view, "secret-two") {
 		t.Fatal("provider 列表泄露 api_key")
@@ -471,11 +497,212 @@ func TestSingleProviderStartsFocused(t *testing.T) {
 	}
 }
 
+func TestMarkdownAndTextareaDoNotPaintBackground(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	markdown := m.renderAssistant(
+		"# 标题\n\n`main()`\n\n```go\nconst version = \"0.1.0\"\n```",
+		0,
+		llm.Usage{},
+	)
+	input := m.textarea.View()
+	for name, rendered := range map[string]string{"markdown": markdown, "textarea": input} {
+		if strings.Contains(rendered, "\x1b[48;") {
+			t.Fatalf("%s 包含背景色 ANSI 控制码: %q", name, rendered)
+		}
+	}
+}
+
+func TestStreamingReplyAppearsInsideViewport(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.state = stateStreaming
+	m.events = make(chan agent.Event)
+	next, _ := m.updateStreaming(agentEventMsg(agent.Event{
+		Kind:      agent.EventModelTextDelta,
+		Text:      "正在流式输出",
+		Iteration: 1,
+	}))
+	got := next.(Model)
+	view := got.conversationView()
+	if !strings.Contains(view, "正在流式输出") || !strings.Contains(view, "Imagining") {
+		t.Fatalf("流式动态区内容 = %q", view)
+	}
+}
+
+func TestThinkingMarkdownUsesMutedTextAndSyntaxColors(t *testing.T) {
+	t.Parallel()
+	style := newThinkingMarkdownStyle(true)
+	if style.Document.Color == nil || *style.Document.Color != "#a6adc8" {
+		t.Fatalf("思考过程正文颜色 = %v", style.Document.Color)
+	}
+	chroma := style.CodeBlock.Chroma
+	if chroma == nil || chroma.Keyword.Color == nil || chroma.LiteralString.Color == nil ||
+		*chroma.Keyword.Color == *chroma.LiteralString.Color {
+		t.Fatalf("思考过程代码缺少语法配色: %#v", chroma)
+	}
+
+	m := testModel()
+	got := m.renderThinking("说明\n\n```go\nconst message = \"hello\"\n```")
+	if !strings.Contains(got, "message") || !strings.Contains(got, "\x1b[38;") {
+		t.Fatalf("思考过程未经过 Markdown 高亮: %q", got)
+	}
+}
+
+func TestFinalReplyReplacesStreamingBlockInViewport(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.state = stateStreaming
+	m.curReply = "尚未完成的流式内容"
+	next, _ := m.updateStreaming(agentEventMsg(agent.Event{
+		Kind: agent.EventFinalReply,
+		Text: "最终回复",
+		Turn: &agent.TurnResult{
+			Reply: "最终回复",
+			Usage: llm.Usage{InputTokens: 10, OutputTokens: 2},
+		},
+	}))
+	got := next.(Model)
+	if got.state != stateIdle || got.curReply != "" {
+		t.Fatalf("最终回复后 state=%v curReply=%q", got.state, got.curReply)
+	}
+	view := got.renderTranscript()
+	if !strings.Contains(view, "最终回复") ||
+		strings.Contains(view, "尚未完成的流式内容") {
+		t.Fatalf("最终 transcript = %q", view)
+	}
+	if strings.Count(view, horizontalSeparator(got.width)) != 2 {
+		t.Fatalf("最终回复没有上下分隔线: %q", view)
+	}
+}
+
+func TestConversationUsesFullScreenViewport(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.resize(100, 40)
+	view := m.View()
+	if !view.AltScreen || view.MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf(
+			"全屏设置 AltScreen=%t MouseMode=%v",
+			view.AltScreen,
+			view.MouseMode,
+		)
+	}
+	if height := lipgloss.Height(view.Content); height != 40 {
+		t.Fatalf("全屏视图高度 = %d，期望 40", height)
+	}
+}
+
+func TestViewportOnlyFollowsNewOutputAtBottom(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	m.resize(40, 12)
+	for index := range 30 {
+		m.appendTranscript(transcriptEntry{
+			kind: transcriptInfo,
+			text: strings.Repeat("line ", index%3+1),
+		})
+	}
+	if !m.viewport.AtBottom() {
+		t.Fatal("追加初始内容后 viewport 未跟随到底部")
+	}
+
+	m.viewport.PageUp()
+	scrolledOffset := m.viewport.YOffset()
+	m.appendTranscript(transcriptEntry{
+		kind: transcriptInfo,
+		text: "用户查看历史时的新输出",
+	})
+	if m.viewport.YOffset() != scrolledOffset {
+		t.Fatalf(
+			"查看历史时被强制滚动: before=%d after=%d",
+			scrolledOffset,
+			m.viewport.YOffset(),
+		)
+	}
+
+	m.viewport.GotoBottom()
+	m.appendTranscript(transcriptEntry{
+		kind: transcriptInfo,
+		text: "底部的新输出",
+	})
+	if !m.viewport.AtBottom() {
+		t.Fatal("位于底部时没有跟随新输出")
+	}
+}
+
+func TestAssistantBlockSeparatesMessagesAndSummarizesUsage(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	got := m.renderAssistant("完成", 2*time.Second, llm.Usage{
+		InputTokens:              1200,
+		OutputTokens:             345,
+		CacheReadInputTokens:     800,
+		CacheCreationInputTokens: 20,
+	})
+	separator := horizontalSeparator(m.width)
+	if strings.Count(got, separator) != 2 {
+		t.Fatalf("模型回复没有上下分隔线: %q", got)
+	}
+	for _, want := range []string{
+		"Tokens: 1,200 input",
+		"345 output",
+		"1,545 total",
+		"Cache: 800 read",
+		"20 write",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("模型回复摘要未包含 %q: %q", want, got)
+		}
+	}
+}
+
+func TestResponseSummaryReportsUnavailableUsage(t *testing.T) {
+	t.Parallel()
+	if got := responseSummary(time.Second, llm.Usage{}); !strings.Contains(got, "Tokens unavailable") {
+		t.Fatalf("缺少 usage 时摘要 = %q", got)
+	}
+}
+
+func TestTerminalThemeAdaptsToLightBackground(t *testing.T) {
+	t.Parallel()
+	m := testModel()
+	darkKeyword := newMarkdownStyle(true).CodeBlock.Chroma.Keyword.Color
+	lightKeyword := newMarkdownStyle(false).CodeBlock.Chroma.Keyword.Color
+	if darkKeyword == nil || lightKeyword == nil || *darkKeyword == *lightKeyword {
+		t.Fatalf("Markdown 明暗主题未使用不同配色: dark=%v light=%v", darkKeyword, lightKeyword)
+	}
+
+	next, _ := m.Update(tea.BackgroundColorMsg{Color: lipgloss.Color("#ffffff")})
+	themed := next.(Model)
+	if themed.darkBG {
+		t.Fatal("浅色终端背景被识别为深色")
+	}
+	if themed.renderer == nil {
+		t.Fatal("切换终端背景后未重建 Markdown renderer")
+	}
+}
+
+func TestInformationalStylesUseTerminalForeground(t *testing.T) {
+	t.Parallel()
+	for name, rendered := range map[string]string{
+		"status": statusStyle.Render("Thinking…"),
+		"error":  errorStyle.Render("Error"),
+	} {
+		if strings.Contains(rendered, "\x1b[38;") {
+			t.Fatalf("%s 使用了固定前景色 ANSI 控制码: %q", name, rendered)
+		}
+	}
+}
+
 func testModel() Model {
 	registry, executor := testRuntime()
-	return New([]config.ProviderConfig{{
+	m := New([]config.ProviderConfig{{
 		Name: "fake", Protocol: "openai", Model: "fake-model", APIKey: "placeholder",
 	}}, "banner", registry, executor)
+	m.screenReady = true
+	m.refreshViewport(true)
+	return m
 }
 
 func testRuntime() (*tool.Registry, *tool.Executor) {

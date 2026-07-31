@@ -2,9 +2,14 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/textarea"
+	"charm.land/glamour/v2"
+	"charm.land/glamour/v2/ansi"
+	glamourstyles "charm.land/glamour/v2/styles"
 	"charm.land/lipgloss/v2"
 
 	"mewcode/internal/agent"
@@ -15,19 +20,149 @@ import (
 var (
 	inputStyle = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("240")).
 			Padding(0, 1)
-	statusStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	errorStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	statusStyle = lipgloss.NewStyle()
+	errorStyle  = lipgloss.NewStyle().Bold(true)
 )
 
-func (m Model) conversationView() string {
+func textareaStyles(hasDarkBackground bool) textarea.Styles {
+	styles := textarea.DefaultStyles(hasDarkBackground)
+	text := lipgloss.NewStyle()
+	placeholder := lipgloss.NewStyle().Italic(true)
+
+	styles.Focused.CursorLine = lipgloss.NewStyle()
+	styles.Focused.EndOfBuffer = lipgloss.NewStyle()
+	styles.Focused.Placeholder = placeholder
+	styles.Focused.Prompt = lipgloss.NewStyle().Bold(true)
+	styles.Focused.Text = text
+
+	styles.Blurred.CursorLine = lipgloss.NewStyle()
+	styles.Blurred.EndOfBuffer = lipgloss.NewStyle()
+	styles.Blurred.Placeholder = placeholder
+	styles.Blurred.Prompt = text
+	styles.Blurred.Text = text
+	styles.Cursor.Color = lipgloss.LightDark(hasDarkBackground)(
+		lipgloss.Color("#005faf"),
+		lipgloss.Color("#89b4fa"),
+	)
+	return styles
+}
+
+type markdownPalette struct {
+	foreground  string
+	muted       string
+	accent      string
+	error       string
+	keyword     string
+	operator    string
+	punctuation string
+	attribute   string
+	class       string
+	stringValue string
+	escape      string
+}
+
+func newMarkdownStyle(hasDarkBackground bool) ansi.StyleConfig {
+	style := glamourstyles.LightStyleConfig
+	palette := markdownPalette{
+		foreground:  "#1f2328",
+		muted:       "#4b5563",
+		accent:      "#005faf",
+		error:       "#b42318",
+		keyword:     "#7e22ce",
+		operator:    "#0369a1",
+		punctuation: "#374151",
+		attribute:   "#9a3412",
+		class:       "#854d0e",
+		stringValue: "#166534",
+		escape:      "#0f766e",
+	}
+	if hasDarkBackground {
+		style = glamourstyles.DarkStyleConfig
+		palette = markdownPalette{
+			foreground:  "#f5f5f5",
+			muted:       "#cdd6f4",
+			accent:      "#89b4fa",
+			error:       "#ff7b86",
+			keyword:     "#cba6f7",
+			operator:    "#89dceb",
+			punctuation: "#bac2de",
+			attribute:   "#fab387",
+			class:       "#f9e2af",
+			stringValue: "#a6e3a1",
+			escape:      "#94e2d5",
+		}
+	}
+
+	// 正文跟随终端默认前景色，避免依赖 Ghostty 的 ANSI 灰色调色板。
+	style.Document.Color = nil
+	style.Heading.Color = stringPointer(palette.accent)
+	style.H1.Color = stringPointer(palette.accent)
+	style.H1.BackgroundColor = nil
+	style.H6.Color = stringPointer(palette.accent)
+	style.HorizontalRule.Color = stringPointer(palette.muted)
+	style.Link.Color = stringPointer(palette.accent)
+	style.LinkText.Color = stringPointer(palette.accent)
+	style.Image.Color = stringPointer(palette.accent)
+	style.ImageText.Color = stringPointer(palette.muted)
+	style.Code.Color = stringPointer(palette.attribute)
+	style.Code.BackgroundColor = nil
+	style.CodeBlock.Color = stringPointer(palette.foreground)
+	style.CodeBlock.BackgroundColor = nil
+
+	chroma := *style.CodeBlock.Chroma
+	chroma.Text.Color = stringPointer(palette.foreground)
+	chroma.Error.Color = stringPointer(palette.error)
+	chroma.Error.BackgroundColor = nil
+	chroma.Comment.Color = stringPointer(palette.muted)
+	chroma.CommentPreproc.Color = stringPointer(palette.attribute)
+	chroma.Keyword.Color = stringPointer(palette.keyword)
+	chroma.KeywordReserved.Color = stringPointer(palette.keyword)
+	chroma.KeywordNamespace.Color = stringPointer(palette.keyword)
+	chroma.KeywordType.Color = stringPointer(palette.accent)
+	chroma.Operator.Color = stringPointer(palette.operator)
+	chroma.Punctuation.Color = stringPointer(palette.punctuation)
+	chroma.Name.Color = stringPointer(palette.foreground)
+	chroma.NameAttribute.Color = stringPointer(palette.attribute)
+	chroma.NameClass.Color = stringPointer(palette.class)
+	chroma.NameFunction.Color = stringPointer(palette.accent)
+	chroma.LiteralNumber.Color = stringPointer(palette.attribute)
+	chroma.LiteralString.Color = stringPointer(palette.stringValue)
+	chroma.LiteralStringEscape.Color = stringPointer(palette.escape)
+	chroma.GenericDeleted.Color = stringPointer(palette.error)
+	chroma.GenericInserted.Color = stringPointer(palette.stringValue)
+	chroma.GenericSubheading.Color = stringPointer(palette.punctuation)
+	chroma.Background = ansi.StylePrimitive{}
+	style.CodeBlock.Chroma = &chroma
+	return style
+}
+
+func newThinkingMarkdownStyle(hasDarkBackground bool) ansi.StyleConfig {
+	style := newMarkdownStyle(hasDarkBackground)
+	foreground := "#5c6370"
+	accent := "#475569"
+	if hasDarkBackground {
+		foreground = "#a6adc8"
+		accent = "#bac2de"
+	}
+	style.Document.Color = stringPointer(foreground)
+	style.Heading.Color = stringPointer(accent)
+	style.H1.Color = stringPointer(accent)
+	style.H6.Color = stringPointer(accent)
+	return style
+}
+
+func stringPointer(value string) *string {
+	return &value
+}
+
+func (m Model) selectionView() string {
+	return strings.TrimRight(m.banner, "\n") + "\n" + m.list.View()
+}
+
+func (m Model) activityView() string {
 	var sections []string
 	if m.state == stateStreaming || m.state == stateConfirming || m.state == stateCompacting {
-		reply := m.curReply
-		if reply != "" {
-			sections = append(sections, "● "+reply)
-		}
 		if m.state == stateCompacting {
 			sections = append(sections, fmt.Sprintf(
 				"%s Compacting… (%s)", m.spinner.View(), formatDuration(m.elapsed),
@@ -46,10 +181,27 @@ func (m Model) conversationView() string {
 			))
 		}
 	}
+	return strings.Join(sections, "\n")
+}
 
+func (m Model) footerView() string {
+	var sections []string
+	if activity := m.activityView(); activity != "" {
+		sections = append(sections, activity)
+	}
 	input := inputStyle.Width(max(m.width-2, 18)).Render(m.textarea.View())
 	sections = append(sections, input, m.statusBar())
 	return strings.Join(sections, "\n")
+}
+
+func (m *Model) layoutViewport() {
+	footerHeight := lipgloss.Height(m.footerView())
+	m.viewport.SetWidth(m.width)
+	m.viewport.SetHeight(max(m.height-footerHeight, 1))
+}
+
+func (m Model) conversationView() string {
+	return m.viewport.View() + "\n" + m.footerView()
 }
 
 func (m Model) statusBar() string {
@@ -118,6 +270,15 @@ func intermediateBlock(text string, width int) string {
 	return statusStyle.Width(max(width-2, 18)).Render("● " + text)
 }
 
+func assistantTextBlock(text string, width int) string {
+	separator := horizontalSeparator(width)
+	return separator + "\n" + strings.Trim(text, "\n") + "\n" + separator
+}
+
+func horizontalSeparator(width int) string {
+	return strings.Repeat("─", max(width-2, 18))
+}
+
 func cacheUsageBlock(usage llm.Usage, width int) string {
 	message := fmt.Sprintf(
 		"● Prompt cache: read %d, write %d tokens",
@@ -127,9 +288,19 @@ func cacheUsageBlock(usage llm.Usage, width int) string {
 	return statusStyle.Width(max(width-2, 18)).Render(message)
 }
 
-func compactionBlock(result agent.CompactionResult, width int) string {
+func compactionBlock(
+	result agent.CompactionResult,
+	hasDarkBackground bool,
+	width int,
+) string {
+	if result.BeforeTokens > 0 && result.AfterTokens > 0 {
+		return compactionStatsBlock(agent.CompactionStats{
+			BeforeTokens: result.BeforeTokens,
+			AfterTokens:  result.AfterTokens,
+		}, hasDarkBackground)
+	}
 	message := fmt.Sprintf(
-		"● Context compacted: %d → %d messages",
+		"◊ Compacted: %d → %d messages",
 		result.Before,
 		result.After,
 	)
@@ -143,15 +314,33 @@ func compactionBlock(result agent.CompactionResult, width int) string {
 	return statusStyle.Width(max(width-2, 18)).Render(message)
 }
 
-func modeBlock(mode agent.RunMode, permissionMode permission.Mode, width int) string {
-	label := "ACT"
-	if mode == agent.ModePlanOnly {
-		label = "PLAN"
+func compactionStatsBlock(stats agent.CompactionStats, hasDarkBackground bool) string {
+	message := fmt.Sprintf(
+		"◊ Compacted: %s → %s estimated tokens",
+		formatTokenCount(stats.BeforeTokens),
+		formatTokenCount(stats.AfterTokens),
+	)
+	color := "#6b7280"
+	if hasDarkBackground {
+		color = "#9399b2"
 	}
+	return lipgloss.NewStyle().
+		Foreground(lipgloss.Color(color)).
+		Render(message)
+}
+
+func modeBlock(mode agent.RunMode, permissionMode permission.Mode, width int) string {
 	return statusStyle.Width(max(width-2, 18)).Render(
-		"● Mode: " + label + " · Permission: " +
+		"● Mode: " + modeLabel(mode) + " · Permission: " +
 			strings.ToUpper(string(permissionMode)),
 	)
+}
+
+func modeLabel(mode agent.RunMode) string {
+	if mode == agent.ModePlanOnly {
+		return "PLAN"
+	}
+	return "ACT"
 }
 
 func cancelledBlock(err error, width int) string {
@@ -202,14 +391,61 @@ func truncateText(value string, limit int) string {
 	return value[:end] + marker
 }
 
-func (m Model) renderAssistant(reply string, elapsed time.Duration) string {
-	rendered := reply
-	if m.renderer != nil {
-		if value, err := m.renderer.Render(reply); err == nil {
-			rendered = strings.TrimSpace(value)
+func (m Model) renderAssistant(
+	reply string,
+	elapsed time.Duration,
+	usage llm.Usage,
+) string {
+	rendered := renderMarkdown(m.renderer, reply)
+	return assistantTextBlock(rendered, m.width) + "\n" +
+		statusStyle.Render(responseSummary(elapsed, usage))
+}
+
+func (m Model) renderThinking(text string) string {
+	return "● " + renderMarkdown(m.thinkingRenderer, text)
+}
+
+func renderMarkdown(renderer *glamour.TermRenderer, text string) string {
+	if renderer != nil {
+		if value, err := renderer.Render(text); err == nil {
+			return strings.TrimSpace(value)
 		}
 	}
-	return fmt.Sprintf("● %s\n%s", rendered, statusStyle.Render("Responded in "+formatDuration(elapsed)))
+	return text
+}
+
+func responseSummary(elapsed time.Duration, usage llm.Usage) string {
+	summary := "Responded in " + formatDuration(elapsed)
+	if usage.Empty() {
+		return summary + " · Tokens unavailable"
+	}
+	total := usage.InputTokens + usage.OutputTokens
+	summary += fmt.Sprintf(
+		" · Tokens: %s input · %s output · %s total",
+		formatTokenCount(usage.InputTokens),
+		formatTokenCount(usage.OutputTokens),
+		formatTokenCount(total),
+	)
+	if usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0 {
+		summary += fmt.Sprintf(
+			" · Cache: %s read · %s write",
+			formatTokenCount(usage.CacheReadInputTokens),
+			formatTokenCount(usage.CacheCreationInputTokens),
+		)
+	}
+	return summary
+}
+
+func formatTokenCount(tokens int64) string {
+	value := strconv.FormatInt(tokens, 10)
+	start := 0
+	if strings.HasPrefix(value, "-") {
+		start = 1
+	}
+	for index := len(value) - 3; index > start; index -= 3 {
+		value = value[:index] + "," + value[index:]
+	}
+	return value
 }
 
 func formatDuration(duration time.Duration) string {

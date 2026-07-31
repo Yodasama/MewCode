@@ -99,6 +99,11 @@ type TurnResult struct {
 	Usage          llm.Usage
 }
 
+type CompactionStats struct {
+	BeforeTokens int64
+	AfterTokens  int64
+}
+
 type Event struct {
 	Kind       EventType
 	State      AgentState
@@ -112,6 +117,7 @@ type Event struct {
 	Plan       *PlanApproval
 	Usage      *llm.Usage
 	Turn       *TurnResult
+	Compaction *CompactionStats
 	Err        error
 }
 

@@ -9,8 +9,11 @@ import (
 	"charm.land/bubbles/v2/list"
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
+	"charm.land/glamour/v2/ansi"
+	"charm.land/lipgloss/v2"
 
 	"mewcode/internal/agent"
 	"mewcode/internal/config"
@@ -21,6 +24,7 @@ import (
 )
 
 type sessionState int
+type screenReadyMsg struct{}
 
 const (
 	stateSelecting sessionState = iota
@@ -32,34 +36,39 @@ const (
 
 // Model 是 MewCode 的 Bubble Tea 状态。
 type Model struct {
-	state       sessionState
-	textarea    textarea.Model
-	spinner     spinner.Model
-	list        list.Model
-	renderer    *glamour.TermRenderer
-	providers   []config.ProviderConfig
-	provider    llm.Provider
-	agent       *agent.Agent
-	mode        agent.RunMode
-	registry    *tool.Registry
-	executor    *tool.Executor
-	permissions *permission.Manager
-	conv        *conversation.Conversation
-	events      <-chan agent.Event
-	approval    *agent.ApprovalRequest
-	plan        *agent.PlanApproval
-	curReply    string
-	iteration   int
-	thinking    bool
-	turnStart   time.Time
-	elapsed     time.Duration
-	width       int
-	height      int
-	banner      string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	runCancel   context.CancelFunc
-	startupErr  error
+	state            sessionState
+	textarea         textarea.Model
+	viewport         viewport.Model
+	spinner          spinner.Model
+	list             list.Model
+	renderer         *glamour.TermRenderer
+	thinkingRenderer *glamour.TermRenderer
+	providers        []config.ProviderConfig
+	provider         llm.Provider
+	agent            *agent.Agent
+	mode             agent.RunMode
+	registry         *tool.Registry
+	executor         *tool.Executor
+	permissions      *permission.Manager
+	conv             *conversation.Conversation
+	events           <-chan agent.Event
+	approval         *agent.ApprovalRequest
+	plan             *agent.PlanApproval
+	curReply         string
+	iteration        int
+	thinking         bool
+	turnStart        time.Time
+	elapsed          time.Duration
+	width            int
+	height           int
+	banner           string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	runCancel        context.CancelFunc
+	startupErr       error
+	darkBG           bool
+	transcript       []transcriptEntry
+	screenReady      bool
 }
 
 // New 创建 TUI model。
@@ -79,6 +88,12 @@ func New(
 	input.SetHeight(3)
 	input.SetWidth(76)
 	input.Focus()
+	conversationViewport := viewport.New(
+		viewport.WithWidth(80),
+		viewport.WithHeight(17),
+	)
+	conversationViewport.SoftWrap = true
+	conversationViewport.FillHeight = true
 
 	var permissions *permission.Manager
 	if len(managers) > 0 {
@@ -88,6 +103,7 @@ func New(
 		state:       stateIdle,
 		mode:        agent.ModeAct,
 		textarea:    input,
+		viewport:    conversationViewport,
 		spinner:     spinner.New(spinner.WithSpinner(spinner.Dot)),
 		providers:   providers,
 		registry:    registry,
@@ -99,12 +115,13 @@ func New(
 		banner:      banner,
 		ctx:         ctx,
 		cancel:      cancel,
+		transcript: []transcriptEntry{{
+			kind: transcriptBanner,
+			text: banner,
+		}},
 	}
-	m.rebuildRenderer()
-
 	if len(providers) > 1 {
 		m.state = stateSelecting
-		m.list = newProviderList(providers, m.width, m.height)
 	} else if len(providers) == 1 {
 		m.provider, m.startupErr = llm.New(providers[0])
 		if m.startupErr == nil {
@@ -113,20 +130,34 @@ func New(
 	} else {
 		m.startupErr = fmt.Errorf("providers 不能为空")
 	}
+	m.applyTerminalTheme(true)
 	return m
 }
 
 func (m Model) Init() tea.Cmd {
-	if m.state == stateSelecting {
-		return tea.Println(m.banner)
-	}
-	return tea.Batch(tea.Println(m.banner), m.textarea.Focus())
+	return tea.Batch(
+		m.textarea.Focus(),
+		tea.RequestBackgroundColor,
+		tea.Tick(50*time.Millisecond, func(time.Time) tea.Msg {
+			return screenReadyMsg{}
+		}),
+	)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case screenReadyMsg:
+		m.screenReady = true
+		m.refreshViewport(true)
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
+	case tea.BackgroundColorMsg:
+		m.applyTerminalTheme(msg.IsDark())
+	case tea.MouseWheelMsg:
+		if m.state != stateSelecting {
+			m.viewport, _ = m.viewport.Update(msg)
+			return m, nil
+		}
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			if m.state == stateCompacting {
@@ -143,6 +174,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.state = stateStreaming
 				m.approval = nil
 				m.plan = nil
+				m.refreshViewport(m.viewport.AtBottom())
 				if wasConfirming {
 					return m, waitForEvent(m.events)
 				}
@@ -150,6 +182,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.cancel()
 			return m, tea.Quit
+		}
+		if m.state != stateSelecting {
+			switch msg.String() {
+			case "pgup":
+				m.viewport.PageUp()
+				return m, nil
+			case "pgdown":
+				m.viewport.PageDown()
+				return m, nil
+			case "home":
+				m.viewport.GotoTop()
+				return m, nil
+			case "end":
+				m.viewport.GotoBottom()
+				return m, nil
+			}
 		}
 	}
 
@@ -171,17 +219,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) View() tea.View {
 	var content string
-	if m.state == stateSelecting {
-		content = m.list.View()
+	if !m.screenReady {
+		content = ""
+	} else if m.state == stateSelecting {
+		content = m.selectionView()
 	} else {
 		content = m.conversationView()
 	}
 	view := tea.NewView(content)
-	view.AltScreen = false
+	view.AltScreen = true
+	if m.state != stateSelecting {
+		view.MouseMode = tea.MouseModeCellMotion
+	}
 	return view
 }
 
-// Run 启动 inline TUI。
+// Run 启动全屏 TUI。
 func (m Model) Run() error {
 	if m.startupErr != nil {
 		m.cancel()
@@ -197,19 +250,62 @@ func (m *Model) resize(width, height int) {
 	m.textarea.SetWidth(max(m.width-6, 10))
 	if m.state == stateSelecting {
 		m.list.SetWidth(m.width)
-		m.list.SetHeight(max(m.height-2, 5))
+		m.list.SetHeight(max(m.height-lipgloss.Height(m.banner)-1, 5))
 	}
 	m.rebuildRenderer()
+	m.refreshViewport(m.viewport.AtBottom())
 }
 
 func (m *Model) rebuildRenderer() {
-	renderer, err := glamour.NewTermRenderer(
-		glamour.WithStandardStyle("dark"),
-		glamour.WithWordWrap(max(m.width-6, 20)),
+	renderer, err := newRenderer(
+		newMarkdownStyle(m.darkBG),
+		max(m.width-6, 20),
 	)
 	if err != nil {
 		m.startupErr = fmt.Errorf("初始化 Markdown 渲染器失败: %w", err)
 		return
 	}
+	thinkingRenderer, err := newRenderer(
+		newThinkingMarkdownStyle(m.darkBG),
+		max(m.width-6, 20),
+	)
+	if err != nil {
+		m.startupErr = fmt.Errorf("初始化思考过程 Markdown 渲染器失败: %w", err)
+		return
+	}
 	m.renderer = renderer
+	m.thinkingRenderer = thinkingRenderer
+}
+
+func newRenderer(
+	style ansi.StyleConfig,
+	width int,
+) (*glamour.TermRenderer, error) {
+	return glamour.NewTermRenderer(
+		glamour.WithStyles(style),
+		glamour.WithWordWrap(width),
+	)
+}
+
+func (m *Model) applyTerminalTheme(hasDarkBackground bool) {
+	m.darkBG = hasDarkBackground
+	m.textarea.SetStyles(textareaStyles(hasDarkBackground))
+	m.spinner.Style = lipgloss.NewStyle().Foreground(
+		lipgloss.LightDark(hasDarkBackground)(
+			lipgloss.Color("#005faf"),
+			lipgloss.Color("#89b4fa"),
+		),
+	)
+	if m.state == stateSelecting {
+		selected := m.list.GlobalIndex()
+		m.list = newProviderList(
+			m.providers,
+			m.width,
+			max(m.height-lipgloss.Height(m.banner)-1, 5),
+			hasDarkBackground,
+		)
+		m.list.Select(selected)
+	}
+	m.rebuildRenderer()
+	m.refreshViewport(m.viewport.AtBottom())
 }

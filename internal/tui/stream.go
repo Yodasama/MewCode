@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 
 type agentEventMsg agent.Event
 type agentClosedMsg struct{}
+
 type compactionDoneMsg struct {
 	result agent.CompactionResult
 	err    error
@@ -63,7 +63,12 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	}
 	if text == "/compact" {
 		if m.agent == nil {
-			return m, tea.Println(errorBlock(fmt.Errorf("agent 尚未初始化"), m.width))
+			m.textarea.Reset()
+			m.appendTranscript(transcriptEntry{
+				kind: transcriptError,
+				text: "agent 尚未初始化",
+			})
+			return m, nil
 		}
 		runCtx, runCancel := context.WithCancel(m.ctx)
 		m.runCancel = runCancel
@@ -72,6 +77,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.textarea.Reset()
 		m.textarea.Blur()
 		m.state = stateCompacting
+		m.refreshViewport(true)
 		return m, tea.Batch(
 			waitForCompaction(runCtx, m.agent, m.conv.Messages()),
 			m.spinner.Tick,
@@ -81,16 +87,27 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		fields := strings.Fields(text)
 		if len(fields) != 2 || m.permissions == nil {
 			m.textarea.Reset()
-			return m, tea.Println(errorBlock(
-				fmt.Errorf("用法：/permissions strict|default|permissive"), m.width,
-			))
+			m.appendTranscript(transcriptEntry{
+				kind: transcriptError,
+				text: "用法：/permissions strict|default|permissive",
+			})
+			return m, nil
 		}
 		if err := m.permissions.SetMode(permission.Mode(fields[1])); err != nil {
 			m.textarea.Reset()
-			return m, tea.Println(errorBlock(err, m.width))
+			m.appendTranscript(transcriptEntry{
+				kind: transcriptError,
+				text: err.Error(),
+			})
+			return m, nil
 		}
 		m.textarea.Reset()
-		return m, tea.Println(modeBlock(m.mode, m.permissionMode(), m.width))
+		m.appendTranscript(transcriptEntry{
+			kind: transcriptInfo,
+			text: "Mode: " + modeLabel(m.mode) + " · Permission: " +
+				strings.ToUpper(string(m.permissionMode())),
+		})
+		return m, nil
 	}
 	if text == "/plan" || text == "/act" {
 		if text == "/plan" {
@@ -99,10 +116,20 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			m.mode = agent.ModeAct
 		}
 		m.textarea.Reset()
-		return m, tea.Println(modeBlock(m.mode, m.permissionMode(), m.width))
+		m.appendTranscript(transcriptEntry{
+			kind: transcriptInfo,
+			text: "Mode: " + modeLabel(m.mode) + " · Permission: " +
+				strings.ToUpper(string(m.permissionMode())),
+		})
+		return m, nil
 	}
 	if m.agent == nil {
-		return m, tea.Println(errorBlock(fmt.Errorf("agent 尚未初始化"), m.width))
+		m.textarea.Reset()
+		m.appendTranscript(transcriptEntry{
+			kind: transcriptError,
+			text: "agent 尚未初始化",
+		})
+		return m, nil
 	}
 
 	m.curReply = ""
@@ -121,9 +148,13 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	m.textarea.Reset()
 	m.textarea.Blur()
 	m.state = stateStreaming
+	m.transcript = append(m.transcript, transcriptEntry{
+		kind: transcriptUser,
+		text: text,
+	})
+	m.refreshViewport(true)
 
 	return m, tea.Batch(
-		tea.Println(userBlock(text, m.width)),
 		waitForEvent(m.events),
 		m.spinner.Tick,
 	)
@@ -133,97 +164,146 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case agentEventMsg:
 		event := agent.Event(msg)
+		follow := m.viewport.AtBottom()
 		switch event.Kind {
 		case agent.EventError:
 			if event.Turn != nil {
 				m.applyTurn(event.Turn)
 			}
+			message := "未知错误"
+			if event.Err != nil {
+				message = event.Err.Error()
+			}
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind: transcriptError,
+				text: message,
+			})
 			m.finishTurn()
-			return m, tea.Batch(
-				tea.Println(errorBlock(event.Err, m.width)),
-				m.textarea.Focus(),
-			)
+			m.refreshViewport(follow)
+			return m, m.textarea.Focus()
 		case agent.EventCancelled:
 			if event.Turn != nil {
 				m.applyTurn(event.Turn)
 			}
+			cancelled := ""
+			if event.Err != nil {
+				cancelled = event.Err.Error()
+			}
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind: transcriptCancelled,
+				text: cancelled,
+			})
 			m.finishTurn()
-			return m, tea.Batch(
-				tea.Println(cancelledBlock(event.Err, m.width)),
-				m.textarea.Focus(),
-			)
+			m.refreshViewport(follow)
+			return m, m.textarea.Focus()
 		case agent.EventFinalReply:
 			m.elapsed = time.Since(m.turnStart)
+			usage := llm.Usage{}
 			if event.Turn != nil {
 				m.applyTurn(event.Turn)
+				usage = event.Turn.Usage
 			}
 			reply := event.Text
 			if event.Turn != nil {
 				reply = event.Turn.Reply
 			}
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind:    transcriptAssistant,
+				text:    reply,
+				elapsed: m.elapsed,
+				usage:   usage,
+			})
 			m.finishTurn()
-			return m, tea.Batch(
-				tea.Println(m.renderAssistant(reply, m.elapsed)),
-				m.textarea.Focus(),
-			)
+			m.refreshViewport(follow)
+			return m, m.textarea.Focus()
 		case agent.EventUserMessage:
 			return m, waitForEvent(m.events)
 		case agent.EventThinkingDelta:
 			m.thinking = true
+			m.layoutViewport()
 			return m, waitForEvent(m.events)
 		case agent.EventModelTextDelta:
 			if m.iteration != event.Iteration {
+				if strings.TrimSpace(m.curReply) != "" {
+					m.transcript = append(m.transcript, transcriptEntry{
+						kind: transcriptThinking,
+						text: m.curReply,
+					})
+				}
 				m.iteration = event.Iteration
 				m.curReply = ""
 			}
 			m.thinking = false
 			m.curReply += event.Text
+			m.refreshViewport(follow)
 			return m, waitForEvent(m.events)
 		case agent.EventApprovalRequired:
 			m.approval = event.Approval
 			m.state = stateConfirming
+			m.refreshViewport(follow)
 			return m, nil
 		case agent.EventPlanReady:
 			m.plan = event.Plan
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind: transcriptPlan,
+				text: event.Text,
+			})
 			m.curReply = ""
 			m.state = stateConfirming
-			return m, tea.Println(intermediateBlock(event.Text, m.width))
+			m.refreshViewport(follow)
+			return m, nil
 		case agent.EventCacheUsage:
 			if event.Usage == nil ||
 				(event.Usage.CacheReadInputTokens == 0 &&
 					event.Usage.CacheCreationInputTokens == 0) {
 				return m, waitForEvent(m.events)
 			}
-			return m, tea.Batch(
-				tea.Println(cacheUsageBlock(*event.Usage, m.width)),
-				waitForEvent(m.events),
-			)
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind:  transcriptCache,
+				usage: *event.Usage,
+			})
+			m.refreshViewport(follow)
+			return m, waitForEvent(m.events)
 		case agent.EventCompaction:
-			return m, tea.Batch(
-				tea.Println(intermediateBlock(event.Text, m.width)),
-				waitForEvent(m.events),
-			)
+			if event.Compaction != nil {
+				m.transcript = append(m.transcript, transcriptEntry{
+					kind:  transcriptCompaction,
+					stats: *event.Compaction,
+				})
+			} else {
+				m.transcript = append(m.transcript, transcriptEntry{
+					kind: transcriptInfo,
+					text: event.Text,
+				})
+			}
+			m.refreshViewport(follow)
+			return m, waitForEvent(m.events)
 		case agent.EventToolCallStarted, agent.EventToolResult:
-			commands := make([]tea.Cmd, 0, 3)
-			if m.curReply != "" {
-				commands = append(commands, tea.Println(intermediateBlock(m.curReply, m.width)))
+			if strings.TrimSpace(m.curReply) != "" {
+				m.transcript = append(m.transcript, transcriptEntry{
+					kind: transcriptThinking,
+					text: m.curReply,
+				})
 				m.curReply = ""
 			}
-			commands = append(
-				commands,
-				tea.Println(toolEventBlock(event, m.width)),
-				waitForEvent(m.events),
-			)
-			return m, tea.Batch(commands...)
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind:  transcriptTool,
+				event: event,
+			})
+			m.refreshViewport(follow)
+			return m, waitForEvent(m.events)
 		default:
 			return m, waitForEvent(m.events)
 		}
 	case agentClosedMsg:
+		follow := m.viewport.AtBottom()
+		m.transcript = append(m.transcript, transcriptEntry{
+			kind: transcriptError,
+			text: "agent 事件流意外结束",
+		})
 		m.finishTurn()
-		return m, tea.Batch(
-			tea.Println(errorBlock(fmt.Errorf("agent 事件流意外结束"), m.width)),
-			m.textarea.Focus(),
-		)
+		m.refreshViewport(follow)
+		return m, m.textarea.Focus()
 	case spinner.TickMsg:
 		m.elapsed = time.Since(m.turnStart)
 		var cmd tea.Cmd
@@ -236,19 +316,24 @@ func (m Model) updateStreaming(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) updateCompacting(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case compactionDoneMsg:
+		follow := m.viewport.AtBottom()
 		if msg.err != nil {
+			m.transcript = append(m.transcript, transcriptEntry{
+				kind: transcriptError,
+				text: msg.err.Error(),
+			})
 			m.finishTurn()
-			return m, tea.Batch(
-				tea.Println(errorBlock(msg.err, m.width)),
-				m.textarea.Focus(),
-			)
+			m.refreshViewport(follow)
+			return m, m.textarea.Focus()
 		}
 		m.conv.Replace(msg.result.Messages)
+		m.transcript = append(m.transcript, transcriptEntry{
+			kind:       transcriptCompaction,
+			compaction: msg.result,
+		})
 		m.finishTurn()
-		return m, tea.Batch(
-			tea.Println(compactionBlock(msg.result, m.width)),
-			m.textarea.Focus(),
-		)
+		m.refreshViewport(follow)
+		return m, m.textarea.Focus()
 	case spinner.TickMsg:
 		m.elapsed = time.Since(m.turnStart)
 		var cmd tea.Cmd
@@ -293,6 +378,7 @@ func (m Model) updateConfirming(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.approval = nil
 	}
 	m.state = stateStreaming
+	m.refreshViewport(m.viewport.AtBottom())
 	return m, waitForEvent(m.events)
 }
 

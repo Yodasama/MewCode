@@ -227,9 +227,13 @@ func TestAutomaticCompactionReplacesHistoryAndKeepsCurrentTrace(t *testing.T) {
 	}}
 	var terminal *TurnResult
 	var compactionEvents int
+	var compactionStats *CompactionStats
 	for event := range runner.Run(context.Background(), history, "当前请求") {
 		if event.Kind == EventCompaction {
 			compactionEvents++
+			if event.Compaction != nil {
+				compactionStats = event.Compaction
+			}
 		}
 		if event.Kind == EventFinalReply {
 			terminal = event.Turn
@@ -248,6 +252,10 @@ func TestAutomaticCompactionReplacesHistoryAndKeepsCurrentTrace(t *testing.T) {
 	}
 	if terminal.Usage.InputTokens != 30 || compactionEvents != 2 {
 		t.Fatalf("Usage=%#v compaction events=%d", terminal.Usage, compactionEvents)
+	}
+	if compactionStats == nil || compactionStats.BeforeTokens <= 0 ||
+		compactionStats.AfterTokens <= 0 {
+		t.Fatalf("压缩 token 估算 = %#v", compactionStats)
 	}
 	if len(provider.requests) != 2 {
 		t.Fatalf("Provider 请求数 = %d", len(provider.requests))
